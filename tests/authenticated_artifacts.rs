@@ -1370,6 +1370,9 @@ mod delivery {
             .open()
             .accept(&f.evidence(), &f.trust(), &FixedClock(100))
             .unwrap();
+        delivery_inputs(f, accepted.accepted().clone())
+    }
+    fn delivery_inputs(f: &Fixture, accepted: durable::Accepted) -> (DeliveryRequest, Live, Spy) {
         let live = Live(Rc::new(RefCell::new(f.trust().0)));
         let spy = Spy {
             sends: 0,
@@ -1382,7 +1385,7 @@ mod delivery {
         (
             DeliveryRequest {
                 version: durable::VERSION.into(),
-                accepted: accepted.accepted().clone(),
+                accepted,
                 account_id: "account".into(),
                 destination_id: "destination".into(),
                 delivery_operation_id: "delivery".into(),
@@ -1400,6 +1403,157 @@ mod delivery {
             .snapshot(r)
             .unwrap()
     }
+    #[test]
+    fn replaced_bytes_child() {
+        let Some(dir) = std::env::var_os("CORE_AUTH_REPLACED_BYTES_DIR") else {
+            return;
+        };
+        // Recover the original scope independently of the damaged store. Fixture::at
+        // would try to put the original bytes before the paths under test ran.
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/authenticated-artifact-v1.json"))
+                .unwrap();
+        let evidence =
+            Evidence::decode(vector["canonical_evidence"].as_str().unwrap().as_bytes()).unwrap();
+        let f = Fixture {
+            dir: dir.into(),
+            cleanup: false,
+            scope: evidence.producer.statement.scope.clone(),
+        };
+        let accepted =
+            serde_json::from_slice(&std::fs::read(f.dir.join("accepted.json")).unwrap()).unwrap();
+        let (request, trust, mut spy) = delivery_inputs(&f, accepted);
+        let mut store = f.open();
+        let clock = FixedClock(100);
+        let read = store.read(&request.accepted, &trust, &clock);
+        let duplicate = store.accept(&evidence, &trust, &clock);
+        let delivery = open(&f).deliver(&request, &Grant, &mut spy, &trust, &clock);
+        let errors = [
+            read.unwrap_err(),
+            duplicate.unwrap_err(),
+            delivery.unwrap_err(),
+        ]
+        .map(|error| error.to_string());
+        std::fs::write(
+            f.dir.join("fresh-denials.json"),
+            serde_json::to_vec(&(errors, spy.sends, spy.reads)).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn same_length_replacement_blocks_fresh_accept_read_and_delivery() {
+        let f = Fixture::new();
+        let (request, trust, _) = setup(&f);
+        assert_eq!(
+            f.open()
+                .read(&request.accepted, &trust, &FixedClock(100))
+                .unwrap()
+                .1,
+            BYTES
+        );
+        std::fs::write(
+            f.dir.join("accepted.json"),
+            serde_json::to_vec(&request.accepted).unwrap(),
+        )
+        .unwrap();
+        drop(open(&f)); // Initialize all observer tables before recording their original state.
+        let observe = || {
+            let db = Connection::open_with_flags(
+                f.dir.join("core.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let schema: String = db
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='artifacts_immutable'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let bytes: Vec<u8> = db
+                .query_row("SELECT bytes FROM artifacts", [], |r| r.get(0))
+                .unwrap();
+            // Preserve raw SQLite values, including every identity, record, signature and link.
+            let mut records = Vec::new();
+            for query in [
+                "SELECT identity,reference FROM artifacts",
+                "SELECT * FROM validations",
+                "SELECT * FROM acceptances",
+                "SELECT * FROM authenticated_artifact_evidence",
+            ] {
+                let mut statement = db.prepare(query).unwrap();
+                let width = statement.column_count();
+                let rows: Vec<Vec<rusqlite::types::Value>> = statement
+                    .query_map([], |r| (0..width).map(|i| r.get(i)).collect())
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(rows.len(), 1, "{query}");
+                records.extend(rows);
+            }
+            for table in ["outbox", "outbox_reservations", "outbox_evidence"] {
+                let count: u64 = db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, 0, "{table}");
+            }
+            (schema, records, bytes)
+        };
+        let (schema, records, original) = observe();
+        assert_eq!(original, BYTES);
+        assert_eq!(durable::digest(&original), f.scope.artifact.sha256);
+        // Original literal hash from the independent Ed25519 test vector.
+        assert_eq!(
+            f.scope.artifact.sha256,
+            "1abd9939eb2ecfd5ea047c060e93e4b7bcfe6abf948d877247894d6dbac01594"
+        );
+        let mut replacement = original;
+        replacement[0] ^= 1;
+        // Independent Python hashlib over the literal 35-byte fixture with its first bit changed.
+        assert_eq!(
+            durable::digest(&replacement),
+            "0c6a2514695ed5790bc82fdd11449a346815bc51d5cacb47d86fa48500b1201a"
+        );
+        let mut db = f.db();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch("DROP TRIGGER artifacts_immutable")
+            .unwrap();
+        assert_eq!(
+            tx.execute("UPDATE artifacts SET bytes=?1", [&replacement])
+                .unwrap(),
+            1
+        );
+        tx.execute_batch(&schema).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let expected = (schema, records, replacement);
+        assert_eq!(observe(), expected);
+        let mut child = BoundedChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "delivery::replaced_bytes_child", "--nocapture"])
+                .env("CORE_AUTH_REPLACED_BYTES_DIR", &f.dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "replacement child timeout");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (errors, sends, lookups): ([String; 3], usize, usize) =
+            serde_json::from_slice(&std::fs::read(f.dir.join("fresh-denials.json")).unwrap())
+                .unwrap();
+        assert_eq!(errors, ["artifact bytes/reference mismatch"; 3]);
+        assert_eq!((sends, lookups), (0, 0));
+        assert_eq!(observe(), expected);
+    }
+
     #[test]
     fn clock_regression_between_artifact_guards_fences_send_and_readback() {
         for (cutoff, sends) in [(8, 0), (12, 1)] {
