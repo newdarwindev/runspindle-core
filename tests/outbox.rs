@@ -1021,6 +1021,221 @@ fn schema_reopen_child() {
     .unwrap();
 }
 
+// The per-process limit affects every regular file the faulted child writes.
+// Record observed transport calls in a tiny separate file, and open the
+// synthetic destination ledger read-only so its own journal cannot mask them.
+#[cfg(unix)]
+struct LimitedPeer<'a>(&'a Path);
+#[cfg(unix)]
+impl Transport for LimitedPeer<'_> {
+    fn send(&mut self, _: &DeliveryRequest, _: &[u8]) -> anyhow::Result<Option<DeliveryReceipt>> {
+        std::fs::write(self.0.join("unexpected-send"), b"send")?;
+        panic!("send reached during refused store write");
+    }
+
+    fn lookup(&mut self, request: &DeliveryRequest) -> anyhow::Result<Vec<DeliveryReceipt>> {
+        use std::io::Write;
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.0.join("limited-lookups"))?;
+        log.write_all(b"L")?;
+        let peer = Connection::open_with_flags(
+            self.0.join("peer.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let (receipt, bytes): (String, Vec<u8>) = peer.query_row(
+            "SELECT receipt,bytes FROM receipts WHERE operation=?1",
+            [&request.delivery_operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(bytes == BYTES, "unexpected ledger bytes");
+        Ok(vec![serde_json::from_str(&receipt)?])
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn limited_store_write_child() {
+    let Some(directory) = std::env::var_os("CORE_LIMITED_WRITE_DIR") else {
+        return;
+    };
+    let directory = Path::new(&directory);
+    let request: DeliveryRequest =
+        serde_json::from_slice(&std::fs::read(directory.join("request.json")).unwrap()).unwrap();
+    // A failed open would exercise a different boundary. Both real stores must
+    // read previously committed data before attempting the reservation/settlement.
+    let db = directory.join("core.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    assert_eq!(store.accepted(&request.accepted).unwrap(), BYTES);
+    let error = store
+        .put(
+            VERSION,
+            request.accepted.artifact().binding.clone(),
+            "failed-artifact".into(),
+            1,
+            &[42; 8192],
+        )
+        .unwrap_err();
+    let artifact_code = expect_write_refusal(error);
+    drop(store);
+    let mut outbox = Outbox::open(&db).unwrap();
+    let error = outbox
+        .deliver(
+            &request,
+            &Grant(request.clone()),
+            &mut LimitedPeer(directory),
+        )
+        .err()
+        .expect("a refused WAL commit must not report successful delivery");
+    let outbox_code = expect_write_refusal(error);
+    std::fs::write(
+        directory.join("sqlite-codes"),
+        format!("{artifact_code} {outbox_code}"),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn expect_write_refusal(error: anyhow::Error) -> i32 {
+    let code = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error())
+        .map(|e| e.extended_code);
+    assert!(
+        matches!(
+            code,
+            Some(rusqlite::ffi::SQLITE_IOERR_WRITE | rusqlite::ffi::SQLITE_FULL)
+        ),
+        "expected SQLite write failure, observed {error:#}"
+    );
+    code.unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_wal_write_preserves_reservation_and_delivery_across_reopen() {
+    for already_sent in [false, true] {
+        let t = Temp::new();
+        let r = request(&t);
+        std::fs::write(t.0.join("request.json"), serde_json::to_vec(&r).unwrap()).unwrap();
+        let mut peer = Peer::open(&t.0.join("peer.sqlite"));
+        let mut outbox = Outbox::open(t.db()).unwrap();
+        if already_sent {
+            peer.lost = true;
+            assert_eq!(
+                outbox
+                    .deliver(&r, &Grant(r.clone()), &mut peer)
+                    .unwrap()
+                    .state,
+                DeliveryState::Unknown
+            );
+        }
+        let prior = outbox.snapshot(&r).unwrap();
+        // Leave the initialized WAL and shared memory mapped. This isolates
+        // a failed WAL transaction from a refused initial SHM allocation.
+        let limited = Command::new("python3")
+            .arg("-I")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/limited_file_writer.py"),
+            )
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "limited_store_write_child", "--nocapture"])
+            .current_dir(&t.0)
+            .env("CORE_LIMITED_WRITE_DIR", &t.0)
+            // The test runner's own output may be a regular file over the limit.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut limited = SchemaChild(limited);
+        let status = limited.status();
+        let stderr = std::io::read_to_string(limited.0.stderr.take().unwrap()).unwrap();
+        assert!(status.success(), "limited store child failed: {stderr}");
+        assert!(t.0.join("probe").is_file());
+        eprintln!(
+            "already_sent={already_sent}; artifact/outbox SQLite extended codes: {}",
+            std::fs::read_to_string(t.0.join("sqlite-codes")).unwrap()
+        );
+        assert!(!t.0.join("unexpected-send").try_exists().unwrap());
+        let observed_lookups = std::fs::read(t.0.join("limited-lookups")).unwrap_or_else(|error| {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            Vec::new()
+        });
+        assert_eq!(
+            observed_lookups,
+            if already_sent { b"L".as_slice() } else { b"" }
+        );
+        drop(outbox);
+        // Both copies of the reservation must agree. Fresh SQL and the independent
+        // destination observe whether the failed transaction changed either copy.
+        let sql = Connection::open(t.db()).unwrap();
+        let (artifact, bytes): (String, Vec<u8>) = sql
+            .query_row(
+                "SELECT reference,bytes FROM artifacts WHERE (SELECT count(*) FROM artifacts)=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<ArtifactRef>(&artifact).unwrap(),
+            *r.accepted.artifact()
+        );
+        assert_eq!(bytes, BYTES);
+        let integrity: String = sql
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let count: (usize, usize) = sql
+            .query_row(
+                "SELECT (SELECT count(*) FROM outbox),(SELECT count(*) FROM outbox_reservations)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            count,
+            (usize::from(already_sent), usize::from(already_sent))
+        );
+        if already_sent {
+            let (request, retained, state): (String,String,String) = sql.query_row(
+                "SELECT o.request,r.request,o.state FROM outbox o JOIN outbox_reservations r USING(operation) WHERE operation=?1",
+                [&r.delivery_operation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DeliveryRequest>(&request).unwrap(),
+                r
+            );
+            assert_eq!(request, retained);
+            assert_eq!(state, "unknown");
+        }
+        drop(sql);
+        assert_eq!(Outbox::open(t.db()).unwrap().snapshot(&r).unwrap(), prior);
+        assert_eq!(peer.count("send"), u64::from(already_sent));
+        assert_eq!(peer.count("lookup"), 0);
+        SchemaChild::spawn(&t, "deliver", "recovered.txt").wait();
+        assert_eq!(std::fs::read(t.0.join("recovered.txt")).unwrap(), b"opened");
+        let recovered = Outbox::open(t.db()).unwrap().snapshot(&r).unwrap().unwrap();
+        assert_eq!(recovered.state, DeliveryState::Delivered);
+        assert_eq!(recovered.request, r);
+        let (receipt, bytes): (String, Vec<u8>) = peer
+            .db
+            .query_row(
+                "SELECT receipt,bytes FROM receipts WHERE operation=?1",
+                [&r.delivery_operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<DeliveryReceipt>(&receipt).unwrap(),
+            recovered.receipt.unwrap()
+        );
+        assert_eq!(bytes, BYTES);
+        assert_eq!(peer.count("send"), 1);
+        assert_eq!(peer.count("lookup"), 1);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn orphaned_wal_blocks_fresh_process_without_destroying_delivery_evidence() {

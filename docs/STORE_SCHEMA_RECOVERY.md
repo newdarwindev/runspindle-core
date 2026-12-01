@@ -1,5 +1,38 @@
 # Fail-closed store reopening
 
+## Refused writes on an intact local filesystem
+
+The Unix regression opens the actual Core artifact and outbox entrypoints in a
+fresh process against a disposable SQLite database. A 1 KiB `RLIMIT_FSIZE`
+applies only to that process. A probe first observes `EFBIG` when writing at
+offset 1024. The parent holds the initialized WAL and shared memory open so the
+child reaches the transaction against an existing store. Its failed artifact
+insert and outbox update must return a SQLite write-error or disk-full code.
+The test owns every modified path and bounds child execution to 15 seconds.
+
+| State before the failed write | Independent observations after the fault and recovery |
+| --- | --- |
+| Accepted artifact, no delivery | Only the original artifact identity and bytes remain. Neither reservation table has a row. The limited worker makes zero transport calls. A fresh unrestricted worker sends once and verifies the receipt. |
+| Original send committed at the synthetic destination, acknowledgement lost | The limited worker reads the exact receipt once and makes zero sends. After it fails to persist settlement, direct SQL finds the matching reservation and journal still Unknown. Another fresh worker verifies the same receipt and bytes. The destination contains one delivery. |
+
+The observer records attempted calls outside Core and reads the separate
+destination ledger. Both databases use invented identities and content. The
+parent also checks SQLite integrity after each fault. The outbox mutation suite
+drops the settlement commit error and requires the named test to reject its
+false delivery result.
+
+With the locked dependencies, Rust 1.94.1, protoc 3.21.12 and Python 3
+available, run the regression from the repository root.
+
+```sh
+cargo test --locked --offline --features delivery-runtime --test outbox refused_wal_write_preserves_reservation_and_delivery_across_reopen -- --exact --nocapture
+```
+
+A macOS 27.2 arm64 APFS run observed `SQLITE_IOERR_WRITE` (778) at both
+write boundaries. This qualifies a kernel-enforced per-process limit. Disk
+exhaustion, storage-device errors, interrupted sync, physical power loss,
+simultaneous loss of all files, and Temporal history loss remain unqualified.
+
 ## Main database missing with surviving SQLite sidecars
 
 Core's artifact and outbox stores check for a surviving WAL, shared-memory
