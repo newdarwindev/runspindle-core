@@ -1064,6 +1064,8 @@ fn misbound_artifact_links_block_authenticated_read_and_duplicate_acceptance() {
                 .args(["--exact", "authenticated_artifact_child", "--nocapture"])
                 .env("CORE_AUTH_ARTIFACT_DIR", &f.dir)
                 .env("CORE_AUTH_ARTIFACT_CHECK_LINK", "1")
+                // Keep the nested libtest output out of the parent's receipt marker.
+                .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap(),
         );
