@@ -705,6 +705,8 @@ fn fresh_process_reopens_exact_evidence_and_rechecks_revocation() {
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "authenticated_artifact_child", "--nocapture"])
             .env("CORE_AUTH_ARTIFACT_DIR", &f.dir)
+            // Keep the child harness from splitting the parent's result line.
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap(),
     );
@@ -1064,6 +1066,7 @@ fn misbound_artifact_links_block_authenticated_read_and_duplicate_acceptance() {
                 .args(["--exact", "authenticated_artifact_child", "--nocapture"])
                 .env("CORE_AUTH_ARTIFACT_DIR", &f.dir)
                 .env("CORE_AUTH_ARTIFACT_CHECK_LINK", "1")
+                .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap(),
         );
@@ -1747,6 +1750,7 @@ mod delivery {
                     "--nocapture",
                 ])
                 .env("CORE_AUTH_DELIVERY_DIR", &f.dir)
+                .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap(),
         );
