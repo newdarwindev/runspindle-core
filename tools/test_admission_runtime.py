@@ -91,10 +91,11 @@ def run(platform, platform_prepared, core_prepared, seed=17):
             w = worker()
             start_registry = {"command": "start_host", "registry_id": registry}
             registry_run = client(start_registry)["run_id"]
+            locator = {"registry_id": registry, "run_id": registry_run}
 
             def admit(r=request):
                 return client(
-                    {"command": "admit_host", "registry_id": registry, "request": r}
+                    {"command": "admit_host", **locator, "request": r}
                 )
 
             script["authorized"] = False
@@ -202,7 +203,7 @@ def run(platform, platform_prepared, core_prepared, seed=17):
             write()
             wait(query, lambda s: s and s["execution"] == {"Terminal": "Completed"})
             wait(
-                lambda: client({"command": "host_registry", "registry_id": registry}),
+                lambda: client({"command": "host_registry", **locator}),
                 lambda s: job in s["terminal"],
             )
             script["request"] = revision

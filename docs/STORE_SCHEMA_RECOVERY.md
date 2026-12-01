@@ -321,17 +321,29 @@ predecessor. Its SQLite open path can initialize a new store. Later Core
 artifact acceptances and outbox reservations record distinct downstream
 operations. A native job may have run before any of those records existed.
 
-A recovery caller that has independently retained the `run_id` returned by
-`start_host` could bind namespace, registry ID and original run ID on every
-query and update. The SDK's `WorkflowHandle::new` accepts an explicit
-`WorkflowExecutionInfo.run_id`. The current `admit_host` selects by registry ID
-only. A recovery design would need to keep the original run pin on the update
-itself and prohibit a fallback to start. A missing locator, unavailable
-history or replacement run would hold the request. Losing the original start
-response leaves no established locator in this path. Bootstrap authority for
-an independently known unused namespace would need an explicit owner and
-lifetime before recovery could safely admit new work. A narrower Host snapshot
-can corroborate the observed operation without granting a new admission.
+`start_host` returns the Temporal registry run ID. For both `admit_host` and
+`host_registry`, the caller must retain and supply this original run ID with
+the registry ID. Malformed or missing locators fail during CLI decoding before
+connection. Each SDK RPC uses that exact execution in the configured development
+namespace. An update response referring to another run stops before polling or
+reporting an outcome. An omitted run ID in an accepted response leaves the SDK
+handle bound to the caller's original run. `NotFound` never triggers a start.
+
+If the caller lost the original start response or cannot establish its
+provenance, this recovery path has no trusted locator. The explicit `start_host`
+bootstrap command still exists. Who may bootstrap a genuinely unused namespace
+and how to establish its prior use after history loss remain open. The caller must authenticate its saved locator. A well-formed ID for
+another existing run selects that run. `native` and `cancel_native` still address a child
+by deterministic job ID, and generic `history` reads only by workflow ID.
+
+The `host_registry` binary tests use the pinned SDK's in-process callback
+transport to decode the serialized query, update and poll protobufs. They cover
+invalid input, missing history, a changed response run and typed results on the
+original execution. These tests require no server. Run them with:
+
+```sh
+cargo test --locked --offline --features delivery-runtime --bin temporal-runtime host_registry
+```
 
 **Pending disposable server test.** Extend `tools/test_admission_runtime.py`
 on platform `96eb567ef32c68c52c19ea8fd77f11e5340e291b` with the existing

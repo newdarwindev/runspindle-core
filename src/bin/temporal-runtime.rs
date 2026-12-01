@@ -1,5 +1,8 @@
 #[path = "checkpoints/mod.rs"]
 mod admission_checkpoints;
+#[cfg(feature = "host-runtime")]
+#[path = "host_registry/mod.rs"]
+mod host_registry;
 #[cfg(feature = "artifact-store")]
 #[path = "smoke/mod.rs"]
 mod smoke;
@@ -141,12 +144,18 @@ enum Command {
     },
     #[cfg(feature = "host-runtime")]
     AdmitHost {
+        #[serde(deserialize_with = "host_registry::registry_id")]
         registry_id: String,
+        #[serde(deserialize_with = "host_registry::run_id")]
+        run_id: uuid::Uuid,
         request: HostRequest,
     },
     #[cfg(feature = "host-runtime")]
     HostRegistry {
+        #[serde(deserialize_with = "host_registry::registry_id")]
         registry_id: String,
+        #[serde(deserialize_with = "host_registry::run_id")]
+        run_id: uuid::Uuid,
     },
     #[cfg(feature = "host-runtime")]
     Native {
@@ -324,6 +333,9 @@ async fn main() -> anyhow::Result<()> {
         target == "http://temporal:7233",
         "development lane target must be explicit internal temporal:7233"
     );
+    let command = (mode == "client")
+        .then(|| read_client_command(args.get(3).map(String::as_str)))
+        .transpose()?;
     let conn = Connection::connect(
         ConnectionOptions::new(target.parse::<url::Url>()?)
             .connect_timeout(Duration::from_secs(5))
@@ -498,8 +510,29 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         return Ok(());
     }
+    let result = execute_client_command(
+        &client,
+        command.ok_or_else(|| anyhow::anyhow!("client command required"))?,
+    )
+    .await?;
+    if let Some(point) = args.get(4) {
+        anyhow::ensure!(
+            point == "before_reply" && args.get(3).is_some(),
+            "unsupported client checkpoint"
+        );
+        anyhow::ensure!(
+            result.get("status").and_then(|v| v.as_str()) == Some("admitted"),
+            "admitted reply required"
+        );
+        std::process::exit(96);
+    }
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(())
+}
+
+fn read_client_command(path: Option<&str>) -> anyhow::Result<Command> {
     let mut input = String::new();
-    if let Some(path) = args.get(3) {
+    if let Some(path) = path {
         std::fs::File::open(path)?
             .take(1_048_577)
             .read_to_string(&mut input)?;
@@ -509,7 +542,13 @@ async fn main() -> anyhow::Result<()> {
             .read_to_string(&mut input)?;
     }
     anyhow::ensure!(input.len() <= 1_048_576, "oversized input");
-    let command: Command = serde_json::from_str(&input)?;
+    Ok(serde_json::from_str(&input)?)
+}
+
+async fn execute_client_command(
+    client: &Client,
+    command: Command,
+) -> anyhow::Result<serde_json::Value> {
     let result = match command {
         #[cfg(feature = "artifact-store")]
         Command::StartBrowser { target } => {
@@ -810,17 +849,18 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(feature = "host-runtime")]
         Command::AdmitHost {
             registry_id,
+            run_id,
             request,
         } => serde_json::to_value(
-            client
-                .get_workflow_handle::<HostAdmissionRegistry>(registry_id)
-                .execute_update(HostAdmissionRegistry::admit, request, Default::default())
+            host_registry::admit(host_registry::handle(client, registry_id, run_id), request)
                 .await?,
         )?,
         #[cfg(feature = "host-runtime")]
-        Command::HostRegistry { registry_id } => serde_json::to_value(
-            client
-                .get_workflow_handle::<HostAdmissionRegistry>(registry_id)
+        Command::HostRegistry {
+            registry_id,
+            run_id,
+        } => serde_json::to_value(
+            host_registry::handle(client, registry_id, run_id)
                 .query(HostAdmissionRegistry::snapshot, (), Default::default())
                 .await?,
         )?,
@@ -883,19 +923,7 @@ async fn main() -> anyhow::Result<()> {
             serde_json::from_slice(&bytes)?
         }
     };
-    if let Some(point) = args.get(4) {
-        anyhow::ensure!(
-            point == "before_reply" && args.get(3).is_some(),
-            "unsupported client checkpoint"
-        );
-        anyhow::ensure!(
-            result.get("status").and_then(|v| v.as_str()) == Some("admitted"),
-            "admitted reply required"
-        );
-        std::process::exit(96);
-    }
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]

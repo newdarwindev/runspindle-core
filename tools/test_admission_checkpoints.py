@@ -91,10 +91,13 @@ def run(platform, prepared, manifest, point, *, prior_image=None):
 
             registry = "checkpoint-registry"
             w = worker(None if point == "before_reply" else point, image=prior_image)
-            client({"command": "start_host", "registry_id": registry})
+            registry_run = client({"command": "start_host", "registry_id": registry})[
+                "run_id"
+            ]
+            locator = {"registry_id": registry, "run_id": registry_run}
             value = {
                 "command": "admit_host",
-                "registry_id": registry,
+                **locator,
                 "request": request,
             }
             job = (
@@ -170,7 +173,7 @@ def run(platform, prepared, manifest, point, *, prior_image=None):
 
             wait(query, lambda s: s and s["execution"] == "Queued")
             registry_state = client(
-                {"command": "host_registry", "registry_id": registry}
+                {"command": "host_registry", **locator}
             )
             require(
                 len(registry_state["revisions"]) == 1
@@ -183,7 +186,7 @@ def run(platform, prepared, manifest, point, *, prior_image=None):
             write()
             wait(query, lambda s: s and s["execution"] == {"Terminal": "Completed"})
             wait(
-                lambda: client({"command": "host_registry", "registry_id": registry}),
+                lambda: client({"command": "host_registry", **locator}),
                 lambda s: job in s["terminal"],
             )
             observed = effects()

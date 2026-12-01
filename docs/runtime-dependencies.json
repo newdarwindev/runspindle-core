@@ -2,7 +2,7 @@
   "sdk_source_revision": "c675c32469af707e1c979a7b808c70b4a0608b82",
   "sdk_release": "https://github.com/temporalio/sdk-rust/releases/tag/v1.2.0",
   "sdk_source_archive_sha256": "de6eb7e4ac0ab55310506b87baaccf02e0a03616ac3194fc562b433b1a19f3ae",
-  "cargo_lock_sha256": "216df163e47e5f8756267a2b62a162bcc3897f6a54aee0ddfc2eb971fcac70c6",
+  "cargo_lock_sha256": "5f87f4d4af8ba45a7d1744dcc075d7854b716b0b02f88a8e6f206a0692c65a9e",
   "dependencies": [
     {
       "name": "adler2",

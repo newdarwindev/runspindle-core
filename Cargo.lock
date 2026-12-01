@@ -1543,6 +1543,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
+ "prost",
  "ring",
  "runspindle-host",
  "rusqlite",
@@ -1557,6 +1558,7 @@ dependencies = [
  "temporalio-workflow",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]
