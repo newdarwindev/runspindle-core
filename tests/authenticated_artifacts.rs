@@ -946,16 +946,30 @@ fn independent_literal_canonical_and_signature_vector() {
 }
 #[test]
 fn duplicate_acceptance_denies_missing_or_corrupt_validation_without_repair() {
-    for corruption in [
-        "DROP TRIGGER validations_retained;DELETE FROM validations;",
-        "DROP TRIGGER validations_immutable;UPDATE validations SET record='{}';",
+    for (trigger, corruption) in [
+        ("validations_retained", "DELETE FROM validations;"),
+        (
+            "validations_immutable",
+            "UPDATE validations SET record='{}';",
+        ),
     ] {
         let f = Fixture::new();
         let mut store = f.open();
         let accepted = store
             .accept(&f.evidence(), &f.trust(), &FixedClock(100))
             .unwrap();
-        f.db().execute_batch(corruption).unwrap();
+        // Leave the disposable fixture's schema intact so a schema rejection
+        // cannot mask the validation-record check.
+        let db = f.db();
+        let trigger_ddl: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name=?1",
+                [trigger],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute_batch(&format!("DROP TRIGGER {trigger};{corruption}{trigger_ddl}"))
+            .unwrap();
         let before: Vec<String> = f
             .db()
             .prepare("SELECT record FROM validations")
@@ -964,9 +978,12 @@ fn duplicate_acceptance_denies_missing_or_corrupt_validation_without_repair() {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert!(store
+        let error = store
             .accept(&f.evidence(), &f.trust(), &FixedClock(100))
-            .is_err());
+            .unwrap_err();
+        if before.is_empty() {
+            assert_eq!(error.to_string(), "retained validation missing");
+        }
         assert!(store
             .read(accepted.accepted(), &f.trust(), &FixedClock(100))
             .is_err());
