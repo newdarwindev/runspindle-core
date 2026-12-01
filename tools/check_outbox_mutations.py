@@ -17,7 +17,25 @@ from tools.prepared_builder import select  # noqa: E402
 source = (ROOT / "src/outbox.rs").read_text()
 pins = json.loads((ROOT / "temporal/toolchain.json").read_text())
 _, builder = select(pins)
+settlement_commit = "tx.commit()?;\n        Ok(DeliverySnapshot {\n            request: old.request.clone(),"
+acceptance_before_reservation = (
+    "self.store.accepted(&request.accepted)?;\n        let tx = self"
+)
 mutations = [
+    (
+        "reserve-after-whole-store-loss",
+        "missing_whole_store_rejects_old_request_without_reserving_or_resending",
+        {acceptance_before_reservation: "let tx = self"},
+    ),
+    (
+        "claim-delivery-after-failed-settlement-commit",
+        "refused_wal_write_preserves_reservation_and_delivery_across_reopen",
+        {
+            settlement_commit: settlement_commit.replace(
+                "tx.commit()?;", "let _ = tx.commit();"
+            )
+        },
+    ),
     (
         "receipt-request-binding",
         "forged_receipt_bindings_for_unchanged_request_never_establish_delivery",
@@ -56,6 +74,8 @@ mutations = [
     ),
 ]
 expected_anchors = {
+    settlement_commit: 1,
+    acceptance_before_reservation: 1,
     "&self.request == request && valid_id(&self.receipt_id)": 1,
     "durable::require_schema(&tx, OUTBOX_SCHEMA)?;": 1,
     "row.as_ref().map(|row| &row.0) == retained.as_ref()": 1,
@@ -144,6 +164,15 @@ for name, case, replacements in mutations:
             run.returncode
             and f"test {case} ... FAILED" in run.stdout
             and "could not compile" not in run.stdout
+            and (
+                name != "reserve-after-whole-store-loss"
+                or "rebuilt store recorded outbox for the old request" in run.stdout
+            )
+            and (
+                name != "claim-delivery-after-failed-settlement-commit"
+                or "a refused WAL commit must not report successful delivery"
+                in run.stdout
+            )
         ):
             raise AssertionError(run.stdout[-5000:])
         observed.append(
