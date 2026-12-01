@@ -94,9 +94,7 @@ def run(platform, platform_prepared, core_prepared, seed=17):
             locator = {"registry_id": registry, "run_id": registry_run}
 
             def admit(r=request):
-                return client(
-                    {"command": "admit_host", **locator, "request": r}
-                )
+                return client({"command": "admit_host", **locator, "request": r})
 
             script["authorized"] = False
             write()

@@ -7,16 +7,17 @@ pre-commit cases explicitly do not claim a separately durable mutation gap.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 import hashlib
 import json
-from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
 import types
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from typing import Any
 
 from runtime_artifact import validate
 from test_host_runtime import admission, require, wait
@@ -68,7 +69,7 @@ def run(platform, prepared, manifest, point, *, prior_image=None):
         write()
         with module.Lane(prepared) as lane:
 
-            def command(value, checkpoint=None):
+            def command(value: dict[str, Any], checkpoint: str | None = None) -> Any:
                 name = uuid.uuid4().hex + ".json"
                 (directory / name).write_text(json.dumps(value))
                 args = ["client", "http://temporal:7233", "/effects/" + name]
@@ -78,7 +79,7 @@ def run(platform, prepared, manifest, point, *, prior_image=None):
                     manifest["image_id"], args, mounts=mounts, deadline=60
                 )
 
-            def client(value):
+            def client(value: dict[str, Any]) -> Any:
                 return json.loads(command(value).stdout)
 
             def worker(checkpoint=None, image=None):
@@ -172,9 +173,7 @@ def run(platform, prepared, manifest, point, *, prior_image=None):
                 return client({"command": "native", "job_id": job})
 
             wait(query, lambda s: s and s["execution"] == "Queued")
-            registry_state = client(
-                {"command": "host_registry", **locator}
-            )
+            registry_state = client({"command": "host_registry", **locator})
             require(
                 len(registry_state["revisions"]) == 1
                 and len({a["task_id"] for a in registry_state["revisions"].values()})

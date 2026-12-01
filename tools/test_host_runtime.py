@@ -185,9 +185,7 @@ def run(
             bad = json.loads(json.dumps(request))
             bad["admission"]["host_id"] = "other-host"
             require(
-                client(
-                    {"command": "admit_host", **locator, "request": bad}
-                )["status"]
+                client({"command": "admit_host", **locator, "request": bad})["status"]
                 == "denied",
                 "changed authority accepted",
             )
