@@ -1086,8 +1086,7 @@ fn limited_store_write_child() {
             &Grant(request.clone()),
             &mut LimitedPeer(directory),
         )
-        .err()
-        .expect("a refused WAL commit must not report successful delivery");
+        .expect_err("a refused WAL commit must not report successful delivery");
     let outbox_code = expect_write_refusal(error);
     std::fs::write(
         directory.join("sqlite-codes"),
