@@ -41,8 +41,9 @@ class HistoryObserver(unittest.TestCase):
         missing = (
             "Workflow executionsRow not found.  WorkflowId: registry, RunId: missing"
         )
-        cli = subprocess.CompletedProcess(["temporal"], 1, "", missing)
-        self.assertEqual(loss.cli_missing(cli), missing)
+        explicit = "rpc error: code = NotFound desc = " + missing
+        cli = subprocess.CompletedProcess(["temporal"], 1, "", explicit)
+        self.assertEqual(loss.cli_missing(cli), explicit)
 
         def failure(message: str) -> str:
             raise RuntimeError(message)
@@ -58,8 +59,28 @@ class HistoryObserver(unittest.TestCase):
             loss.core_missing(
                 lambda: failure("client failed with exit 1: code: Internal " + missing)
             )
+        for contradictory in (
+            "Internal",
+            "PermissionDenied",
+            "InvalidArgument",
+            "FailedPrecondition",
+            "Unauthenticated",
+            "Canceled",
+            "NotFoundish",
+            "7",
+        ):
+            for msg in (
+                "code = " + contradictory + " " + missing,
+                explicit + "; caused by code: " + contradictory,
+                "code: " + contradictory + " wrapped " + explicit,
+            ):
+                with self.subTest(msg=msg), self.assertRaises(AssertionError):
+                    loss.cli_missing(
+                        subprocess.CompletedProcess(["temporal"], 1, "", msg)
+                    )
         for code, msg in [
-            (0, missing),
+            (0, explicit),
+            (1, missing),
             (1, "update not found"),
             (1, "context deadline exceeded"),
             (1, "rpc error: code = Unavailable: " + missing),

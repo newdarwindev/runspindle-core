@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -163,11 +164,24 @@ def update_poll(
     return result
 
 
-def workflow_missing(message: str) -> bool:
-    # Pinned SQLite persistence and service-layer workflow errors. Exclude a
-    # missing update in an existing replacement, container errors and timeouts.
+STATUS_FIELD = re.compile(
+    r"""\b(?:grpc[-_ ]status(?:[-_ ]code)?|(?:status\s+)?code)\s*[:=]\s*(?:'([^']*)'|"([^"]*)"|([a-zA-Z0-9_]+))""",
+    re.I,
+)
+NOT_FOUND = {"5", "notfound", "some requested entity was not found"}
+
+
+def workflow_missing(message: str, *, require_code: bool = True) -> bool:
+    codes = [
+        next(value for value in match.groups() if value is not None).casefold()
+        for match in STATUS_FIELD.finditer(message)
+    ]
+    if (require_code and not codes) or any(code not in NOT_FOUND for code in codes):
+        return False
     if re.search(
-        r"unavailable|deadline exceeded|timed? ?out|permission denied|namespace not found|internal error",
+        r"\b(?:unavailable|deadline ?exceeded|timed? ?out|permission ?denied|namespace not found|"
+        r"internal(?: error)?|cancell?ed|unauthenticated|invalid ?argument|failed ?precondition|"
+        r"resource ?exhausted|unknown|unimplemented|data ?loss|aborted|already ?exists|out ?of ?range)\b",
         message,
         re.I,
     ):
@@ -185,7 +199,7 @@ def workflow_missing(message: str) -> bool:
 def cli_missing(result: CompletedProcess[str]) -> str:
     require(
         result.returncode == 1 and workflow_missing(result.stderr),
-        "expected missing workflow execution from Temporal CLI: "
+        "expected explicit workflow NotFound from Temporal CLI: "
         + result.stderr.strip(),
     )
     return result.stderr.strip()
@@ -197,16 +211,126 @@ def core_missing(run_command: Callable[[], Any]) -> str:
     except RuntimeError as exc:
         error = str(exc)
         require(
-            error.startswith("client failed with exit 1:")
-            and (
-                "code: 'Some requested entity was not found'" in error
-                or "code: NotFound" in error
-            )
-            and workflow_missing(error),
+            error.startswith("client failed with exit 1:") and workflow_missing(error),
             "expected missing workflow execution from Core: " + error,
         )
         return error
     raise AssertionError("original locator unexpectedly succeeded")
+
+
+def inspect_missing(lane: Any, runs: dict[str, str]) -> Json:
+    results = {}
+    for workflow, run in runs.items():
+        results[workflow] = {
+            method: cli_missing(
+                lane.cli(
+                    "workflow",
+                    method,
+                    "--workflow-id",
+                    workflow,
+                    "--run-id",
+                    run,
+                    "--output",
+                    "json",
+                    "--command-timeout",
+                    "8s",
+                    check=False,
+                )
+            )
+            for method in ("describe", "show")
+        }
+    return results
+
+
+def prepared_identity(lane: Any, pins: Json) -> Json:
+    return {
+        "image_id": lane.image,
+        "architecture": lane.metadata["architecture"],
+        "cli_binary_sha256": lane.metadata["binary_sha256"],
+        "pins_sha256": lane.metadata["pins_sha256"],
+        "archive_sha256": pins["cli"]["artifacts"][lane.metadata["architecture"]][
+            "sha256"
+        ],
+        "cli_revision": pins["cli"]["revision"],
+    }
+
+
+def run_identity(
+    root: Path, platform: Path, manifest: Json, lane: Any, pins: Json
+) -> Json:
+    from tools.hygiene import source_fingerprint
+    from tools.partition_validation import guest_identity, manifests
+    from tools.qualify_verified_authority import require_clean_sources
+
+    revisions = require_clean_sources({"core": root, "platform": platform})
+    require(
+        revisions["platform"] == "96eb567ef32c68c52c19ea8fd77f11e5340e291b",
+        "unreviewed Platform revision",
+    )
+    runner: Json = {"kind": "local_unattested"}
+    if (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        or Path("/etc/runspindle-instance.json").exists()
+        or Path("/etc/runspindle-image.json").exists()
+    ):
+        profile = manifests()[0]["image"]
+        guest_identity(
+            profile
+        )  # Verifies instance/image records and pinned closures on this guest.
+        runner = {
+            "kind": "qualified_strix_guest",
+            "image": {
+                k: profile[k]
+                for k in (
+                    "sha256",
+                    "source_sha",
+                    "controller_sha256",
+                    "recipe_sha256",
+                    "tool_closure_sha256",
+                    "rust_closure_sha256",
+                    "builder_archive_sha256",
+                    "quality_closure_sha256",
+                )
+            },
+        }
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        require(
+            os.environ.get("GITHUB_SHA") == revisions["core"]
+            and os.environ.get("GITHUB_REPOSITORY") == "newdarwindev/runspindle-core",
+            "GitHub checkout does not match this Core revision",
+        )
+        for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+            value = os.environ.get(key, "")
+            require(re.fullmatch(r"[1-9][0-9]*", value), "invalid GitHub run identity")
+            runner[key.lower()] = value
+    require(
+        manifest["source_sha256"]
+        == hashlib.sha256(
+            json.dumps(manifest["source_hashes"], sort_keys=True).encode()
+        ).hexdigest()
+        and manifest["cargo_lock_sha256"] == manifest["source_hashes"]["Cargo.lock"],
+        "prepared summary differs from validated source hashes",
+    )
+    return {
+        "revisions": revisions,
+        "core_source_fingerprint": source_fingerprint(root),
+        "core": {
+            key: manifest[key]
+            for key in (
+                "image_id",
+                "binary_sha256",
+                "features",
+                "dependency_inventory_sha256",
+                "source_sha256",
+                "cargo_lock_sha256",
+            )
+        },
+        "core_build_record_sha256": hashlib.sha256(
+            (root / "docs/runtime-build.json").read_bytes()
+        ).hexdigest(),
+        "platform": prepared_identity(lane, pins),
+        "runner": runner,
+    }
 
 
 def update_reply(event: Json) -> Json:
@@ -253,6 +377,24 @@ def observe_original(
             run,
             "--output",
             "none",
+        )
+        original = lane.cli(
+            "workflow",
+            "show",
+            "--workflow-id",
+            workflow,
+            "--run-id",
+            run,
+            "--output",
+            "json",
+        )
+        events = json.loads(original.stdout)["events"]
+        require(
+            events[0]["workflowExecutionStartedEventAttributes"][
+                "originalExecutionRunId"
+            ]
+            == run,
+            "CLI history did not identify the retained execution",
         )
     duplicate_updates = [
         event["meta"]["update_id"]
@@ -310,19 +452,7 @@ def replacement_cases(
         with make_lane() as lane:
             require(lane.volume not in used_volumes, "test reused a history volume")
             used_volumes.add(lane.volume)
-            missing = {}
-            for workflow, run in runs.items():
-                missing[workflow] = cli_missing(
-                    lane.cli(
-                        "workflow",
-                        "describe",
-                        "--workflow-id",
-                        workflow,
-                        "--run-id",
-                        run,
-                        check=False,
-                    )
-                )
+            missing = inspect_missing(lane, runs)
 
             def command(command: Json) -> Any:
                 return client(lane, image, directory, command)
@@ -347,6 +477,7 @@ def replacement_cases(
             require(
                 command(current_query) == empty, "replacement registry was populated"
             )
+            after_bootstrap = inspect_missing(lane, runs)
             after = [core_missing(lambda: command(q)) for q in (query, admit)]
             require(
                 command(current_query) == empty, "stale submission changed replacement"
@@ -409,7 +540,8 @@ def replacement_cases(
             cases[name] = {
                 "replacement_run": replacement,
                 "volume": lane.volume,
-                "missing_describes": missing,
+                "before_bootstrap_executions": missing,
+                "after_bootstrap_executions": after_bootstrap,
                 "query_update_before_bootstrap": before,
                 "query_update_after_bootstrap": after,
                 "original_poll_before_bootstrap": prior_poll,

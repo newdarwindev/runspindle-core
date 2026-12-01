@@ -108,6 +108,10 @@ def run(
                 )
                 return worker_id
 
+            if loss_receipts is not None:
+                identity = loss.run_identity(
+                    ROOT, Path(platform), manifest, lane, module.read_pins()
+                )
             registry = "admission-registry"
             w = worker()
             start_registry = {"command": "start_host", "registry_id": registry}
@@ -363,6 +367,7 @@ def run(
                 update,
                 histories,
             )
+            receipt["identity"] = identity
             receipt["retained_admission_replies"] = retained
             loss_receipts.append(receipt)
             outcome["missing_original_registry"] = (

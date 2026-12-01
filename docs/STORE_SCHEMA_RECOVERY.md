@@ -408,7 +408,9 @@ and its recorded outcome must be denied. The old run's poll must still fail.
 The observer checks the replacement history for unexpected accepted updates,
 scheduled activities, children and timers. It compares the whole Host state row,
 every peer call, and every session before and after worker teardown. The JSON
-report retains original run IDs and histories, volume names, negative responses,
+report retains original run IDs and histories, exact-run Describe and GetHistory observations
+before and after replacement, Core and Platform revisions and prepared image/binary
+hashes, the verified Strix guest closures when present, volume names, negative responses,
 replacement history hashes and the original effect observations. All fixtures
 use scripted current authority and disposable local peer data.
 
