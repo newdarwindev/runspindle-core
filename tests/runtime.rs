@@ -20,6 +20,39 @@ fn request(task: &str, delivery: &str) -> Admission {
         grant_ref: "grant-1".into(),
     }
 }
+// This diagnostic exercises only the admission decision after verification.
+// Run explicitly to inspect which distinctions the registry state can make.
+#[test]
+#[ignore = "diagnostic for #19, requires no server and qualifies no recovery guarantee"]
+fn observe_registry_history_boundary() {
+    let original = request("task-17", "delivery-17");
+    let mut digest_only = original.clone();
+    digest_only.normalized_digest = "b".repeat(64);
+    assert_eq!(digest_only.binding, original.binding);
+    let mut changed = digest_only.clone();
+    changed.binding.operation_id = "changed-operation".into();
+
+    let mut retained = RegistryState::default();
+    let first = retained.admit(original.clone());
+    assert_eq!(first.status, "admitted");
+    println!("original={first:?}");
+    for (label, request) in [
+        ("exact", original),
+        ("changed", changed),
+        ("digest_only", digest_only),
+    ] {
+        let known = retained.admit(request.clone());
+        let fresh = RegistryState::default().admit(request);
+        println!("{label} retained={known:?} fresh={fresh:?}");
+        if label == "exact" {
+            assert_eq!(known.status, "duplicate_delivery");
+            assert_eq!(known.job_id, first.job_id);
+        } else {
+            assert_eq!(known.status, "delivery_conflict");
+            assert!(known.job_id.is_none());
+        }
+    }
+}
 #[test]
 fn wire_roundtrip_rejects_malformed_integer_and_unknown_fields() {
     let a = request("task", "delivery");

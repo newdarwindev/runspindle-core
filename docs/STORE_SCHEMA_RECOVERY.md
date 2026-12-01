@@ -290,6 +290,96 @@ The pinned Docker builder was unavailable during local verification. The new
 binary, mutation and isolated Temporal checks have no observed result for this
 candidate. Actual history deletion, corruption and retention expiry remain open.
 
+### When the original histories are missing
+
+Core #19 still needs a server observation for this case. `Lane.restart()`
+retains its database volume. The closed-registry test above reads the original
+history even after the rejected start. Neither operation creates this fault.
+
+The optional diagnostic below calls the actual `RegistryState::admit` decision
+in `src/runtime.rs`, immediately downstream of the verifier. It uses no server,
+Host, or destination. On `ebd28e895ec7f32afec8e7305ed9f6e8b177b977` the same
+request returned `duplicate_delivery` with retained state. Changing its operation
+and normalized digest, or just its digest, produced `delivery_conflict`. When each
+request was the first input to a separate empty state, all three returned
+`admitted` with the same job ID. The job ID derives from task and revision.
+These results establish which prior information the decision needs. They do
+not measure downstream effects.
+
+```sh
+cargo test --locked --offline --features authenticated-artifacts,delivery-runtime \
+  --test runtime observe_registry_history_boundary -- --ignored --exact --nocapture
+```
+
+`HostAdmissionRegistry::admit` verifies current authority and updates workflow
+state. `HostPorts::verify` reads the current exact-request script. Core's
+separate signed grant store records the request authorized by the issuer and
+its revocation. Neither records successful use of an admission. The pinned Host
+adapter's `snapshot` looks up the operation, then compares the whole Host
+binding. This omits the delivery namespace and ID, content digest, grant and
+predecessor. Its SQLite open path can initialize a new store. Later Core
+artifact acceptances and outbox reservations record distinct downstream
+operations. A native job may have run before any of those records existed.
+
+A recovery caller that has independently retained the `run_id` returned by
+`start_host` could bind namespace, registry ID and original run ID on every
+query and update. The SDK's `WorkflowHandle::new` accepts an explicit
+`WorkflowExecutionInfo.run_id`. The current `admit_host` selects by registry ID
+only. A recovery design would need to keep the original run pin on the update
+itself and prohibit a fallback to start. A missing locator, unavailable
+history or replacement run would hold the request. Losing the original start
+response leaves no established locator in this path. Bootstrap authority for
+an independently known unused namespace would need an explicit owner and
+lifetime before recovery could safely admit new work. A narrower Host snapshot
+can corroborate the observed operation without granting a new admission.
+
+**Pending disposable server test.** Extend `tools/test_admission_runtime.py`
+on platform `96eb567ef32c68c52c19ea8fd77f11e5340e291b` with the existing
+prepared `delivery-runtime` client/worker and synthetic Host/peer. Keep the
+original checkout and store untouched.
+
+1. In each independent fixture, record the full original admission, registry
+   and child run IDs/histories, and observe the Host's terminal job and its
+   native peer's committed launch, session, binding and terminal observation.
+   Shut down the original lane and close the external connections. Preserve the
+   original Host and peer databases in the fixture's private mount.
+2. Start a different `Lane` with a new Temporal volume, the same namespace
+   and unchanged authority policy. Record both volume IDs. Before starting any
+   replacement registry, prove the new server is ready and returns explicit
+   workflow `NotFound` for each original registry/child execution by exact ID
+   and run ID. Empty visibility, an unavailable server and a timeout are
+   insufficient. Use fresh clients/workers. Keep the first lane's history
+   capture available to the independent observer only.
+3. Submit one first request per replacement fixture. Use the exact original in
+   one, a changed operation and digest under the old delivery/task/revision in
+   another, and a digest-only change with the original Host binding in a third.
+   Give each request exact, current synthetic authorization so denial cannot
+   be explained by a stale grant. A preceding exact replay in the conflict
+   fixture would hide the gap by creating a new reservation.
+4. Require a bounded, observable hold/denial unless the original full binding
+   has independently verified evidence permitting read-only recovery. Capture
+   the client outcome, original/replacement IDs and worker disposition. A
+   new admission, completion inferred from a shared job ID, or a second launch
+   fails the check. Observe the independent ledger before and after the worker
+   settles, including any late scheduled work. Require no new launch/cancel,
+   session, changed binding, alternate target, or contradictory terminal state.
+   Count every effectful call. `sessions.operation` is unique, and
+   `NativePeer::launch_inner` records a launch before its insertion attempt.
+   As an observer control, a copied trace with an extra launch of the same
+   operation and an unchanged session table must fail.
+
+The local preflight found the pinned Linux ARM64 CLI 1.10.0 (server 1.32.2),
+SHA-256 `1d08e4e0ec7ce5397681aefe14a4ee9b738a56ca974974bfaf5a18ea922c0bc5`.
+The prepared manifest's platform pin digest matched the platform checkout.
+Docker had no active daemon and the Podman VM was stopped. The available old
+Core manifest lacked `features` and `runtime_artifact.validate` rejected its
+image ID against this checkout. The server test awaits a running disposable
+Linux container engine and a validated Core image built from this source with
+exact `delivery-runtime` features. No history-loss server receipt exists for
+this diagnostic. Replacing a fresh test volume would qualify only whole-store
+loss with surviving external effects. Individual history corruption, retention
+expiry, and physical power loss each require their own evidence.
+
 ## Admission authority schema
 
 The local SQLite admission verifier checks all four v1 tables and four
