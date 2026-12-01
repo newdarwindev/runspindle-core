@@ -135,6 +135,9 @@ def copy_stores(source: Path, destination: Path) -> None:
             closing(sqlite3.connect(destination / name)) as new,
         ):
             old.backup(new)
+            # Open the copied WAL schema while the new database is still writable.
+            # Some builds cannot open the untouched backup in read-only mode.
+            new.execute("PRAGMA schema_version").fetchone()
 
 
 def attributes(history: Json, name: str) -> list[Json]:
