@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterator
@@ -16,6 +17,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any
 
+from tools.hygiene import digest as file_digest
 from tools.test_host_runtime import require
 
 Json = dict[str, Any]
@@ -165,7 +167,7 @@ def update_poll(
 
 
 STATUS_FIELD = re.compile(
-    r"""\b(?:grpc[-_ ]status(?:[-_ ]code)?|(?:status\s+)?code)\s*[:=]\s*(?:'([^']*)'|"([^"]*)"|([a-zA-Z0-9_]+))""",
+    r"""\b(?:grpc[-_ ]status(?:[-_ ]code)?|status(?:\s+code)?|code)\s*[:=]\s*(?:'([^']*)'|"([^"]*)"|([a-zA-Z0-9_]+))""",
     re.I,
 )
 NOT_FOUND = {"5", "notfound", "some requested entity was not found"}
@@ -176,7 +178,16 @@ def workflow_missing(message: str, *, require_code: bool = True) -> bool:
         next(value for value in match.groups() if value is not None).casefold()
         for match in STATUS_FIELD.finditer(message)
     ]
-    if (require_code and not codes) or any(code not in NOT_FOUND for code in codes):
+    labels = re.findall(
+        r"\b(?:grpc[-_ ]status(?:[-_ ]code)?|status(?:\s+code)?|code)\s*[:=]",
+        message,
+        re.I,
+    )
+    if (
+        len(labels) != len(codes)
+        or (require_code and not codes)
+        or any(code not in NOT_FOUND for code in codes)
+    ):
         return False
     if re.search(
         r"\b(?:unavailable|deadline ?exceeded|timed? ?out|permission ?denied|namespace not found|"
@@ -196,13 +207,105 @@ def workflow_missing(message: str, *, require_code: bool = True) -> bool:
     )
 
 
-def cli_missing(result: CompletedProcess[str]) -> str:
+def verified_observer(
+    root: Path, prepared: Path, temporary: Path, manifest: Json
+) -> tuple[Json, Json]:
+    with (root / "docs/history-loss-build.json").open() as stream:
+        approved = json.load(stream)
     require(
-        result.returncode == 1 and workflow_missing(result.stderr),
-        "expected explicit workflow NotFound from Temporal CLI: "
+        approved["schema_version"] == 1
+        and approved["runtime"] == manifest
+        and manifest["features"] == "delivery-runtime",
+        "unreviewed runtime or feature",
+    )
+    spec = approved["observer"]
+    source = root / "examples/history_loss_observer.rs"
+    require(
+        spec["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        and spec["builder_image_id"] == manifest["builder_image_id"]
+        and spec["architecture"] == manifest["builder_architecture"],
+        "observer build record differs from source/runtime",
+    )
+    executable = temporary / "history-loss-observer"
+    with (
+        (prepared / "history-loss-observer").open("rb") as original,
+        executable.open("xb") as copy_file,
+    ):
+        shutil.copyfileobj(original, copy_file)
+    require(
+        file_digest(executable) == spec["binary_sha256"],
+        "observer executable differs from reviewed build",
+    )
+    executable.chmod(0o555)
+    return {
+        "source": str(executable),
+        "target": "/history-loss-observer",
+        "read_only": True,
+    }, {
+        key: spec[key]
+        for key in (
+            "source_sha256",
+            "binary_sha256",
+            "builder_image_id",
+            "architecture",
+        )
+    }
+
+
+def probe(
+    lane: Any,
+    worker: str,
+    method: str,
+    workflow: str,
+    run: str,
+    update: str | None = None,
+) -> Json:
+    args = ["/history-loss-observer", method, workflow, run]
+    if update is not None:
+        args.append(update)
+    result = lane.exec_client(worker, args, deadline=12)
+    report: Json = json.loads(result.stdout)
+    require(
+        report["method"] == method
+        and report["workflow_id"] == workflow
+        and report["run_id"] == run
+        and report["update_id"] == update
+        and report["namespace"] == "default"
+        and type(report["grpc_status"]) is int,
+        "observer returned the wrong RPC identity",
+    )
+    return report
+
+
+def rpc_ok(report: Json) -> None:
+    require(
+        report["grpc_status"] == 0
+        and report["observation"]["execution_matches"] is True,
+        "observer did not read the expected execution",
+    )
+
+
+def cli_missing(result: CompletedProcess[str], typed: Json | None = None) -> str:
+    if typed is not None:
+        require(
+            type(typed["grpc_status"]) is int
+            and typed["grpc_status"] == 5
+            and workflow_missing(typed["observation"]["message"], require_code=False),
+            "typed RPC did not observe workflow NotFound",
+        )
+    require(
+        result.returncode == 1
+        and workflow_missing(result.stderr, require_code=typed is None),
+        "expected matching workflow NotFound from Temporal CLI: "
         + result.stderr.strip(),
     )
     return result.stderr.strip()
+
+
+def missing_poll(lane: Any, worker: str, registry: str, run: str, update: str) -> Json:
+    typed = probe(lane, worker, "poll", registry, run, update)
+    message = cli_missing(update_poll(lane, registry, run, update, check=False), typed)
+    return {"rpc": typed, "cli": message}
 
 
 def core_missing(run_command: Callable[[], Any]) -> str:
@@ -218,27 +321,26 @@ def core_missing(run_command: Callable[[], Any]) -> str:
     raise AssertionError("original locator unexpectedly succeeded")
 
 
-def inspect_missing(lane: Any, runs: dict[str, str]) -> Json:
-    results = {}
+def inspect_missing(lane: Any, worker: str, runs: dict[str, str]) -> Json:
+    results: Json = {}
     for workflow, run in runs.items():
-        results[workflow] = {
-            method: cli_missing(
-                lane.cli(
-                    "workflow",
-                    method,
-                    "--workflow-id",
-                    workflow,
-                    "--run-id",
-                    run,
-                    "--output",
-                    "json",
-                    "--command-timeout",
-                    "8s",
-                    check=False,
-                )
+        results[workflow] = {}
+        for method in ("describe", "show"):
+            typed = probe(lane, worker, method, workflow, run)
+            cli = lane.cli(
+                "workflow",
+                method,
+                "--workflow-id",
+                workflow,
+                "--run-id",
+                run,
+                "--output",
+                "json",
+                "--command-timeout",
+                "8s",
+                check=False,
             )
-            for method in ("describe", "show")
-        }
+            results[workflow][method] = {"rpc": typed, "cli": cli_missing(cli, typed)}
     return results
 
 
@@ -274,11 +376,15 @@ def run_identity(
         or Path("/etc/runspindle-image.json").exists()
     ):
         profile = manifests()[0]["image"]
-        guest_identity(
-            profile
-        )  # Verifies instance/image records and pinned closures on this guest.
+        instance = guest_identity(profile)
+        unique = {k: instance[k] for k in ("resource", "slot") if k in instance}
+        require(
+            unique or os.environ.get("GITHUB_ACTIONS") == "true",
+            "missing qualified guest identity",
+        )
         runner = {
             "kind": "qualified_strix_guest",
+            "resource_slot_sha256": digest(unique) if unique else None,
             "image": {
                 k: profile[k]
                 for k in (
@@ -326,7 +432,7 @@ def run_identity(
             )
         },
         "core_build_record_sha256": hashlib.sha256(
-            (root / "docs/runtime-build.json").read_bytes()
+            (root / "docs/history-loss-build.json").read_bytes()
         ).hexdigest(),
         "platform": prepared_identity(lane, pins),
         "runner": runner,
@@ -341,8 +447,9 @@ def update_reply(event: Json) -> Json:
 
 
 def observe_original(
-    lane: Any, locator: Json, histories: dict[str, Json]
-) -> tuple[dict[str, str], str]:
+    lane: Any, worker: str, locator: Json, histories: dict[str, Json]
+) -> tuple[dict[str, str], str, Json]:
+    original_reads: Json = {}
     history = histories[locator["registry_id"]]
     children = [
         e["workflow_execution"]
@@ -378,6 +485,11 @@ def observe_original(
             "--output",
             "none",
         )
+        original_reads[workflow] = {}
+        for method in ("describe", "show"):
+            observed = probe(lane, worker, method, workflow, run)
+            rpc_ok(observed)
+            original_reads[workflow][method] = observed
         original = lane.cli(
             "workflow",
             "show",
@@ -406,12 +518,24 @@ def observe_original(
     require(bool(duplicate_updates), "retained duplicate outcome missing")
     update = duplicate_updates[0]
     update_poll(lane, locator["registry_id"], locator["run_id"], update)
-    return runs, update
+    original_poll = probe(
+        lane, worker, "poll", locator["registry_id"], locator["run_id"], update
+    )
+    rpc_ok(original_poll)
+    require(
+        original_poll["observation"]["completed"] is True
+        and original_poll["observation"]["reply"]["status"] == "duplicate_delivery",
+        "original typed poll outcome differs from retained duplicate",
+    )
+    original_reads[locator["registry_id"]]["poll"] = original_poll
+    return runs, update, original_reads
 
 
 def replacement_cases(
     make_lane: Callable[[], Any],
     image: str,
+    observer_mount: Json,
+    platform_image: str,
     source: Path,
     script: Json,
     request: Json,
@@ -452,7 +576,13 @@ def replacement_cases(
         with make_lane() as lane:
             require(lane.volume not in used_volumes, "test reused a history volume")
             used_volumes.add(lane.volume)
-            missing = inspect_missing(lane, runs)
+            require(lane.image == platform_image, "replacement Platform image changed")
+            worker_id = lane.spawn_client(
+                image,
+                ["worker", "http://temporal:7233", "/effects"],
+                mounts=[*mount(directory), observer_mount],
+            )
+            missing = inspect_missing(lane, worker_id, runs)
 
             def command(command: Json) -> Any:
                 return client(lane, image, directory, command)
@@ -461,14 +591,7 @@ def replacement_cases(
             admit = {"command": "admit_host", **old, "request": attempted}
             # These clients cannot start a workflow, and run before the explicit fixture bootstrap.
             before = [core_missing(lambda: command(q)) for q in (query, admit)]
-            prior_poll = cli_missing(
-                update_poll(lane, registry, runs[registry], update, check=False)
-            )
-            worker_id = lane.spawn_client(
-                image,
-                ["worker", "http://temporal:7233", "/effects"],
-                mounts=mount(directory),
-            )
+            prior_poll = missing_poll(lane, worker_id, registry, runs[registry], update)
             replacement = command({"command": "start_host", "registry_id": registry})[
                 "run_id"
             ]
@@ -477,7 +600,7 @@ def replacement_cases(
             require(
                 command(current_query) == empty, "replacement registry was populated"
             )
-            after_bootstrap = inspect_missing(lane, runs)
+            after_bootstrap = inspect_missing(lane, worker_id, runs)
             after = [core_missing(lambda: command(q)) for q in (query, admit)]
             require(
                 command(current_query) == empty, "stale submission changed replacement"
@@ -511,8 +634,16 @@ def replacement_cases(
                 "none",
             )
             update_poll(lane, registry, replacement, update)
-            rejected_poll = cli_missing(
-                update_poll(lane, registry, runs[registry], update, check=False)
+            current_poll = probe(lane, worker_id, "poll", registry, replacement, update)
+            rpc_ok(current_poll)
+            require(
+                current_poll["observation"]["completed"] is True
+                and current_poll["observation"]["reply"]
+                == {"status": "denied", "job_id": None},
+                "replacement typed poll did not return the known denied marker",
+            )
+            rejected_poll = missing_poll(
+                lane, worker_id, registry, runs[registry], update
             )
             require(command(current_query) == empty, "replacement gained a reservation")
             fresh = command(history_command)
@@ -544,6 +675,7 @@ def replacement_cases(
                 "after_bootstrap_executions": after_bootstrap,
                 "query_update_before_bootstrap": before,
                 "query_update_after_bootstrap": after,
+                "replacement_typed_poll": current_poll,
                 "original_poll_before_bootstrap": prior_poll,
                 "original_poll_after_bootstrap": rejected_poll,
                 "replacement_marker_outcome": update_reply(completed[0]),

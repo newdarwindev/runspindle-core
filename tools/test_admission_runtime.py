@@ -23,6 +23,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import admission_history_loss as loss  # noqa: E402
+from tools.hygiene import digest as file_digest  # noqa: E402
 from tools.runtime_artifact import validate  # noqa: E402
 from tools.test_host_runtime import admission, require, wait  # noqa: E402
 
@@ -34,16 +35,11 @@ def run(
     seed: int = 17,
     loss_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    manifest = validate(ROOT, core_prepared)
+    manifest = validate(ROOT, core_prepared, history_loss=loss_receipts is not None)
     require(manifest.get("features") == "delivery-runtime", "complete runtime required")
     path = Path(platform) / "tools/temporal_lane.py"
     lane_bytes = path.read_bytes()
     if loss_receipts is not None:
-        declared = json.loads((ROOT / "docs/runtime-build.json").read_bytes())
-        require(
-            declared["features"] == "delivery-runtime",
-            "history-loss gate requires the reviewed delivery-runtime build record",
-        )
         # Platform 96eb567 owns all server, volume and network lifecycle in this test.
         pins = Path(platform) / "temporal/dependencies.json"
         require(
@@ -57,8 +53,14 @@ def run(
     module.__file__ = str(path)
     exec(compile(lane_bytes, str(path), "exec"), module.__dict__)
     with tempfile.TemporaryDirectory(prefix="admission-recovery-") as temporary:
-        directory = Path(temporary)
+        directory = Path(temporary) / "effects"
+        directory.mkdir()
         mounts = loss.mount(directory)
+        if loss_receipts is not None:
+            observer_mount, observer_identity = loss.verified_observer(
+                ROOT, Path(core_prepared), Path(temporary), manifest
+            )
+            mounts.append(observer_mount)
         request: dict[str, Any] = {
             "version": "runspindle.integration.v1",
             "admission": admission(seed),
@@ -310,7 +312,9 @@ def run(
                             in histories[workflow]["events"][-1]["attributes"],
                             "source child history was incomplete",
                         )
-                original_runs, update = loss.observe_original(lane, locator, histories)
+                original_runs, update, original_reads = loss.observe_original(
+                    lane, w, locator, histories
+                )
 
             # Close the retained run through the isolated server's CLI. A fresh
             # Core client must fail before it can replace the admission state.
@@ -357,6 +361,8 @@ def run(
             receipt = loss.replacement_cases(
                 lambda: module.Lane(platform_prepared),
                 manifest["image_id"],
+                observer_mount,
+                identity["platform"]["image_id"],
                 directory,
                 script,
                 request,
@@ -367,6 +373,20 @@ def run(
                 update,
                 histories,
             )
+            require(
+                identity
+                == loss.run_identity(
+                    ROOT, Path(platform), manifest, lane, module.read_pins()
+                ),
+                "source, build record or runner identity changed during qualification",
+            )
+            require(
+                file_digest(Path(observer_mount["source"]))
+                == observer_identity["binary_sha256"],
+                "observer changed during qualification",
+            )
+            identity["observer"] = observer_identity
+            receipt["original_typed_reads"] = original_reads
             receipt["identity"] = identity
             receipt["retained_admission_replies"] = retained
             loss_receipts.append(receipt)

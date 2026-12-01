@@ -11,9 +11,16 @@ import uuid
 from typing import Any, cast
 
 
-def validate(root: pathlib.Path, prepared: str | pathlib.Path) -> dict[str, Any]:
+def validate(
+    root: pathlib.Path, prepared: str | pathlib.Path, *, history_loss: bool = False
+) -> dict[str, Any]:
     root = pathlib.Path(root)
-    declared = json.loads((root / "docs/runtime-build.json").read_text())
+    if history_loss:
+        declared = json.loads((root / "docs/history-loss-build.json").read_text())[
+            "runtime"
+        ]
+    else:
+        declared = json.loads((root / "docs/runtime-build.json").read_text())
     manifest = json.loads((pathlib.Path(prepared) / "manifest.json").read_text())
     fields = [
         "image_id",

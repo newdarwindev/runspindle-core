@@ -45,3 +45,7 @@ required-features = ["temporal-runtime"]
 
 [lib]
 path = "src/lib.rs"
+
+[[example]]
+name = "history_loss_observer"
+required-features = ["delivery-runtime"]

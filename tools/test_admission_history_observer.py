@@ -1,6 +1,7 @@
 """Offline controls for the observer used by the history-loss service test."""
 
 import base64
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -89,6 +90,132 @@ class HistoryObserver(unittest.TestCase):
             with self.subTest(msg=msg), self.assertRaises(AssertionError):
                 loss.cli_missing(
                     subprocess.CompletedProcess(["temporal"], code, "", msg)
+                )
+
+    def test_statusless_cli_needs_independent_typed_workflow_not_found(self) -> None:
+        message = "Workflow execution not found"
+        cli = subprocess.CompletedProcess(["temporal"], 1, "", "Error: " + message)
+        typed: loss.Json = {"grpc_status": 5, "observation": {"message": message}}
+        self.assertEqual(loss.cli_missing(cli, typed), "Error: " + message)
+        for code in (0, 1, 3, 7, 9, 13, 16, False, "5"):
+            with self.subTest(code=code), self.assertRaises(AssertionError):
+                loss.cli_missing(cli, dict(typed, grpc_status=code))
+        with self.assertRaises(AssertionError):
+            loss.cli_missing(
+                cli, dict(typed, observation={"message": "update not found"})
+            )
+        for suffix in (
+            "; caused by code: Internal",
+            "; grpc-status=7",
+            "; status: OK",
+            "; code: ?",
+        ):
+            with self.subTest(suffix=suffix), self.assertRaises(AssertionError):
+                loss.cli_missing(
+                    subprocess.CompletedProcess(["temporal"], 1, "", message + suffix),
+                    typed,
+                )
+
+    def test_exec_uses_only_the_observed_worker_and_full_locator(self) -> None:
+        class Lane:
+            def exec_client(
+                self, worker: str, args: list[str], deadline: int
+            ) -> subprocess.CompletedProcess[str]:
+                self.call = (worker, args, deadline)
+                return subprocess.CompletedProcess(args, 0, json.dumps(self.report), "")
+
+            report: loss.Json
+
+        fixture = Lane()
+        fixture.report = {
+            "method": "poll",
+            "namespace": "default",
+            "workflow_id": "admission-registry",
+            "run_id": "old",
+            "update_id": "original",
+            "grpc_status": 5,
+            "observation": {"message": "Workflow execution not found"},
+        }
+        loss.probe(
+            fixture, "owned-worker", "poll", "admission-registry", "old", "original"
+        )
+        self.assertEqual(
+            fixture.call,
+            (
+                "owned-worker",
+                [
+                    "/history-loss-observer",
+                    "poll",
+                    "admission-registry",
+                    "old",
+                    "original",
+                ],
+                12,
+            ),
+        )
+        for field, wrong in (
+            ("run_id", "replacement"),
+            ("workflow_id", "other"),
+            ("method", "show"),
+            ("update_id", None),
+            ("namespace", "other"),
+            ("grpc_status", True),
+        ):
+            original = fixture.report
+            fixture.report = dict(original, **{field: wrong})
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                loss.probe(
+                    fixture,
+                    "owned-worker",
+                    "poll",
+                    "admission-registry",
+                    "old",
+                    "original",
+                )
+            fixture.report = original
+
+    def test_observer_binary_and_source_require_separately_reviewed_record(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("docs", "examples", "prepared", "mounted"):
+                (root / name).mkdir()
+            evidence = root / "docs/history-loss-build.json"
+            source = root / "examples/history_loss_observer.rs"
+            helper = root / "prepared/history-loss-observer"
+            source.write_bytes(b"synthetic observer source")
+            helper.write_bytes(b"synthetic binary")
+            manifest = dict(
+                features="delivery-runtime",
+                builder_image_id="builder",
+                builder_architecture="linux/x86_64",
+            )
+            observer = dict(
+                source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                binary_sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
+                builder_image_id="builder",
+                architecture="linux/x86_64",
+            )
+            evidence.write_text(
+                json.dumps(dict(schema_version=1, runtime=manifest, observer=observer))
+            )
+            mount, identity = loss.verified_observer(
+                root, root / "prepared", root / "mounted", manifest
+            )
+            self.assertTrue(mount["read_only"])
+            self.assertEqual(identity, observer)
+            self.assertEqual(Path(mount["source"]).read_bytes(), helper.read_bytes())
+            helper.write_bytes(b"replaced")
+            (root / "second").mkdir()
+            with self.assertRaises(AssertionError):
+                loss.verified_observer(
+                    root, root / "prepared", root / "second", manifest
+                )
+            source.write_bytes(b"altered")
+            with self.assertRaises(AssertionError):
+                loss.verified_observer(
+                    root, root / "prepared", root / "second", manifest
                 )
 
     def test_marker_requires_typed_completed_payload(self) -> None:
