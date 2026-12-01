@@ -323,3 +323,26 @@ execution. The toolchain manifest SHA-256 is
 A revocation lost while the exact schema still appears intact can escape this
 check. SQLite authority schema validation leaves Temporal history corruption,
 storage-device faults and power-loss qualification open under Core #19.
+
+A separate fresh-process test covers an unreadable revocation index with intact
+schema and table data. It verifies a signed grant for admission and dispatch,
+records its revocation, and confirms that the verifier's lookup finds it. The
+test checkpoints the disposable database and damages one byte in the index
+page used by that lookup.
+
+Before and after the child runs, a separate read-only connection sees the
+same schema, signed grant, current authority state and trusted key. It
+verifies the signature and reads the revoked grant ID by scanning the table.
+The indexed lookup returns SQLite's corruption error. The child exercises
+both the admission check and the final authenticated launch guard. The parent
+requires a denied launch for the original binding, no native session, no
+synthetic adapter call or effect receipt, and the exact damaged database bytes.
+
+```sh
+cargo test --locked --offline --features verified-authority --test authority \
+  corrupt_revocation_index_blocks_fresh_admission_and_launch -- --exact
+```
+
+This component test uses a synthetic issuer and local SQLite files. Temporal
+history loss, persistent-device failures and restoration after power loss
+still require separate evidence for Core #19.

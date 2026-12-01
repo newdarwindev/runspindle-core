@@ -4,7 +4,7 @@ use ring::{
     signature::{Ed25519KeyPair, KeyPair},
 };
 use runspindle_core::{
-    authenticated::{AuthenticatedCall, AuthenticatedPorts},
+    authenticated::{AuthenticatedCall, AuthenticatedPorts, AuthorityCheck},
     authority::{self, Action, Assertion, Authority, LocalHelper},
     envelope::Envelope,
     runtime::{self, PortAction, PortCall, PortStatus, RegistryState, SyntheticScript},
@@ -358,10 +358,68 @@ fn authority_schema_reopen_child() {
         helper: Some(LocalHelper::read(directory.join("helper.json")).unwrap()),
         script_directory: Some(directory.clone()),
     };
-    let call =
+    let call: AuthenticatedCall =
         serde_json::from_slice(&std::fs::read(directory.join("call.json")).unwrap()).unwrap();
-    let status = ports.invoke(&call).unwrap().status;
-    std::fs::write(directory.join("result"), format!("{status:?}")).unwrap();
+    let admit = ports.authorized(&AuthorityCheck {
+        wire: call.wire.clone(),
+        action: Action::Admit,
+    });
+    // Exercise the final dispatch guard independently of the admission decision.
+    let launch = ports.invoke(&call).unwrap();
+    std::fs::write(
+        directory.join("result"),
+        serde_json::to_vec(&(admit, launch)).unwrap(),
+    )
+    .unwrap();
+}
+
+fn check_fresh_authority_denials(f: &Fixture) {
+    let call = f.call(PortAction::Launch, Action::Dispatch);
+    f.ports();
+    std::fs::write(
+        f.directory.join("helper.json"),
+        serde_json::to_vec(&f.helper).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        f.directory.join("call.json"),
+        serde_json::to_vec(&call).unwrap(),
+    )
+    .unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "authority_schema_reopen_child"])
+        .env("CORE_AUTHORITY_SCHEMA_TEST_DIR", &f.directory)
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("authority schema child failed to finish: {other:?}");
+            }
+        }
+    };
+    assert!(status.success());
+    let (admit, launch): (bool, runtime::PortReply) =
+        serde_json::from_slice(&std::fs::read(f.directory.join("result")).unwrap()).unwrap();
+    assert!(!admit, "fresh admission unexpectedly authorized");
+    assert_eq!(
+        launch.status,
+        PortStatus::Denied,
+        "fresh launch unexpectedly authorized"
+    );
+    assert_eq!(launch.binding, call.call.admission.binding);
+    assert_eq!(launch.native_session_id, None);
+    f.assert_zero_calls();
+    assert!(!std::fs::read_dir(&f.directory).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("effect-")));
 }
 
 #[test]
@@ -373,18 +431,6 @@ fn invalid_revocation_schema_blocks_fresh_dispatch_without_effects() {
         let f = Fixture::new();
         f.insert(&f.assertion(), false);
         assert!(f.helper.verify(f.wire.as_bytes(), Action::Dispatch));
-        f.ports();
-        std::fs::write(
-            f.directory.join("helper.json"),
-            serde_json::to_vec(&f.helper).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            f.directory.join("call.json"),
-            serde_json::to_vec(&f.call(PortAction::Launch, Action::Dispatch)).unwrap(),
-        )
-        .unwrap();
-
         let db = Connection::open(&f.helper.database).unwrap();
         db.execute("INSERT INTO revocations VALUES('grant-1')", [])
             .unwrap();
@@ -395,29 +441,7 @@ fn invalid_revocation_schema_blocks_fresh_dispatch_without_effects() {
         assert_eq!(db.execute("DELETE FROM revocations", []).unwrap(), 1);
         drop(db);
 
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "authority_schema_reopen_child"])
-            .env("CORE_AUTHORITY_SCHEMA_TEST_DIR", &f.directory)
-            .spawn()
-            .unwrap();
-        let end = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
-                other => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("authority schema child failed to finish: {other:?}");
-                }
-            }
-        };
-        assert!(status.success());
-        f.assert_zero_calls();
-        assert_eq!(
-            std::fs::read_to_string(f.directory.join("result")).unwrap(),
-            "Denied"
-        );
+        check_fresh_authority_denials(&f);
         let db = Connection::open(&f.helper.database).unwrap();
         let retained: Option<String> = db
             .query_row(
@@ -431,6 +455,144 @@ fn invalid_revocation_schema_blocks_fresh_dispatch_without_effects() {
             (!replacement.is_empty()).then_some(replacement.trim_end_matches(';'))
         );
     }
+}
+
+#[test]
+fn corrupt_revocation_index_blocks_fresh_admission_and_launch() {
+    let f = Fixture::new();
+    let assertion = f.assertion();
+    f.insert(&assertion, false);
+    for action in [Action::Admit, Action::Dispatch] {
+        assert!(f.helper.verify(f.wire.as_bytes(), action));
+    }
+    let db = Connection::open(&f.helper.database).unwrap();
+    let grant = &assertion.grant_id;
+    db.execute("INSERT INTO revocations VALUES(?1)", [grant])
+        .unwrap();
+    const LOOKUP: &str = "SELECT EXISTS(SELECT 1 FROM revocations WHERE grant_id=?1)";
+    assert!(db
+        .query_row(LOOKUP, [grant], |r| r.get::<_, bool>(0))
+        .unwrap());
+
+    // Read both the logical identity and the revocation's actual table row without its index.
+    let retained = |db: &Connection| {
+        let mut query = db
+            .prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap();
+        let schema: Vec<(String, String)> = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let version: u64 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let signed: (String, Vec<u8>) = db
+            .query_row(
+                "SELECT assertion,signature FROM grants WHERE grant_id=?1",
+                [grant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(signed.0, serde_json::to_string(&assertion).unwrap());
+        let (key, key_from, key_until, revoked): (Vec<u8>, u64, u64, bool) = db
+            .query_row(
+                "SELECT public_key,not_before_ms,expires_at_ms,revoked FROM trust_roots
+                 WHERE issuer=?1 AND key_id=?2",
+                params![assertion.issuer, assertion.key_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(!revoked);
+        assert_eq!(key, f.key.public_key().as_ref());
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
+            .verify(&assertion.signing_bytes().unwrap(), &signed.1)
+            .unwrap();
+        let (issued, until): (u64, u64) = db
+            .query_row(
+                "SELECT issued_at_ms,valid_until_ms FROM authority_state WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let row: String = db
+            .query_row("SELECT grant_id FROM revocations NOT INDEXED", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(&row, grant);
+        let now = authority::now_ms().unwrap();
+        assert!(issued.max(key_from).max(assertion.not_before_ms) <= now);
+        assert!(now < until.min(key_until).min(assertion.expires_at_ms));
+        (schema, signed, key, key_from, key_until, issued, until, row)
+    };
+    let original = retained(&db);
+    let (index, root_page): (String, usize) = db
+        .query_row(
+            "SELECT name, rootpage FROM sqlite_schema
+             WHERE type='index' AND tbl_name='revocations'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN {LOOKUP}")).unwrap();
+    let plans: Vec<String> = explain
+        .query_map([grant], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(plans
+        .iter()
+        .any(|s| s.contains(&format!("USING COVERING INDEX {index} (grant_id=?)"))));
+    drop(explain);
+    let page_size: usize = db
+        .pragma_query_value(None, "page_size", |r| r.get(0))
+        .unwrap();
+    let checkpoint: (u32, u32, u32) = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(checkpoint, (0, 0, 0));
+    drop(db);
+
+    // Only this fixture's one-entry index leaf changes. The signed grant and the
+    // independent revocation table row remain readable to the parent.
+    let mut expected = std::fs::read(&f.helper.database).unwrap();
+    assert!(root_page > 1);
+    let offset = (root_page - 1).checked_mul(page_size).unwrap();
+    assert_eq!(expected[offset], 0x0a, "expected the fixture's index leaf");
+    expected[offset] = 0xff;
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f.helper.database)
+            .unwrap();
+        file.seek(SeekFrom::Start(offset as u64)).unwrap();
+        file.write_all(&expected[offset..=offset]).unwrap();
+        file.sync_all().unwrap();
+    }
+    let observe = || {
+        assert_eq!(std::fs::read(&f.helper.database).unwrap(), expected);
+        let db = Connection::open_with_flags(
+            &f.helper.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(retained(&db), original);
+        let error = db
+            .query_row(LOOKUP, [grant], |r| r.get::<_, bool>(0))
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt)
+        );
+    };
+    observe();
+    check_fresh_authority_denials(&f);
+    observe();
 }
 
 #[test]
