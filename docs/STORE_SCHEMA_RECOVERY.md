@@ -345,7 +345,7 @@ original execution. These tests require no server. Run them with:
 cargo test --locked --offline --features delivery-runtime --bin temporal-runtime host_registry
 ```
 
-**Pending disposable server test.** Extend `tools/test_admission_runtime.py`
+**Disposable server test awaiting execution.** Run `tools/test_admission_runtime.py --history-loss`
 on platform `96eb567ef32c68c52c19ea8fd77f11e5340e291b` with the existing
 prepared `delivery-runtime` client/worker and synthetic Host/peer. Keep the
 original checkout and store untouched.
@@ -391,6 +391,47 @@ exact `delivery-runtime` features. No history-loss server receipt exists for
 this diagnostic. Replacing a fresh test volume would qualify only whole-store
 loss with surviving external effects. Individual history corruption, retention
 expiry, and physical power loss each require their own evidence.
+
+### Running the history-loss regression
+
+The opt-in test uses the existing synthetic Host admission workload. Each of
+its two repetitions closes the first Platform lane before creating three new
+lanes. SQLite backup copies the quiescent Host and peer databases into each
+worker's private mount. Only the observer retains the original histories.
+Before and after explicit replacement bootstrap, the test requires the old
+Core Query and Update to fail with a workflow-specific gRPC NotFound. It also
+polls a known completed update through the pinned Temporal CLI. The replacement
+receives one deliberately invalid control update with that same update ID after
+the stale admission test. Polling this marker on the replacement must succeed,
+and its recorded outcome must be denied. The old run's poll must still fail.
+
+The observer checks the replacement history for unexpected accepted updates,
+scheduled activities, children and timers. It compares the whole Host state row,
+every peer call, and every session before and after worker teardown. The JSON
+report retains original run IDs and histories, volume names, negative responses,
+replacement history hashes and the original effect observations. All fixtures
+use scripted current authority and disposable local peer data.
+
+Use a qualified prepared Platform lane at the revision above and a source-bound
+Core `delivery-runtime` image matching the reviewed `docs/runtime-build.json`
+record. The current base record names `verified-authority,authenticated-artifacts`.
+It does not qualify the new service test. After the required artifacts have
+been qualified, the existing admission entry point accepts:
+
+```sh
+python3 -B tools/test_admission_runtime.py --history-loss \
+  --platform "$PLATFORM" --platform-prepared "$PLATFORM_PREPARED" \
+  --core-prepared "$CORE_PREPARED" --report "$REPORT"
+```
+
+The standalone observer controls run with
+`python3 -B tools/test_admission_history_observer.py`. They use real SQLite
+files and synthetic protocol fixtures. The separate locked SDK tests above
+cover Core's accepted-update Poll after a nonterminal server reply. The CLI
+poll checks server state across replacement. The test does not restore lost
+admission history, supply authority to bootstrap a new production registry,
+pin native child query or cancellation commands, or simulate selective history
+expiry or corruption.
 
 ## Admission authority schema
 
