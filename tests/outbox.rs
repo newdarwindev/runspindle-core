@@ -1002,13 +1002,27 @@ fn schema_reopen_child() {
         serde_json::from_slice(&std::fs::read(directory.join("request.json")).unwrap()).unwrap();
     let outcome = match Outbox::open(directory.join("core.sqlite")) {
         Ok(mut outbox) => {
-            if std::env::var("CORE_SCHEMA_MODE").unwrap() == "deliver" {
-                let mut peer = Peer::open(&directory.join("peer.sqlite"));
-                // A reopened journal may try to send even when the provider's
-                // unique receipt rejects it. Count the attempted call separately.
-                let _ = outbox.deliver(&r, &Grant(r.clone()), &mut peer);
-            } else {
-                assert!(outbox.snapshot(&r).unwrap().is_some());
+            match std::env::var("CORE_SCHEMA_MODE").unwrap().as_str() {
+                "deliver" => {
+                    let mut peer = Peer::open(&directory.join("peer.sqlite"));
+                    // A reopened journal may try to send even when the provider's
+                    // unique receipt rejects it. Count the attempted call separately.
+                    let _ = outbox.deliver(&r, &Grant(r.clone()), &mut peer);
+                }
+                "missing-acceptance" => {
+                    let mut peer = Peer::open(&directory.join("peer.sqlite"));
+                    let error = outbox
+                        .deliver(&r, &Grant(r.clone()), &mut peer)
+                        .expect_err("old request was admitted without its accepted bytes");
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<rusqlite::Error>(),
+                            Some(rusqlite::Error::QueryReturnedNoRows)
+                        ),
+                        "unexpected rejection: {error:#}"
+                    );
+                }
+                _ => assert!(outbox.snapshot(&r).unwrap().is_some()),
             }
             "opened"
         }
@@ -1233,6 +1247,96 @@ fn refused_wal_write_preserves_reservation_and_delivery_across_reopen() {
         assert_eq!(peer.count("send"), 1);
         assert_eq!(peer.count("lookup"), 1);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_whole_store_rejects_old_request_without_reserving_or_resending() {
+    let t = Temp::new();
+    let r = request(&t);
+    std::fs::write(t.0.join("request.json"), serde_json::to_vec(&r).unwrap()).unwrap();
+    let peer = Peer::open(&t.0.join("peer.sqlite"));
+    assert_eq!(SchemaChild(child(&t.0, "after")).status().code(), Some(94));
+    assert_eq!(peer.count("send"), 1);
+    let (receipt, bytes): (String, Vec<u8>) = peer
+        .db
+        .query_row(
+            "SELECT receipt,bytes FROM receipts WHERE operation=?1",
+            [&r.delivery_operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let original: DeliveryReceipt = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(original.request, r);
+    assert_eq!(bytes, BYTES);
+
+    // All original Core files, including real uncheckpointed frames, are now
+    // unavailable. Preserve them elsewhere in the same test-owned directory.
+    let saved = t.0.join("saved");
+    std::fs::create_dir(&saved).unwrap();
+    assert!(
+        std::fs::metadata(t.0.join("core.sqlite-wal"))
+            .unwrap()
+            .len()
+            > 32
+    );
+    for name in ["core.sqlite", "core.sqlite-wal", "core.sqlite-shm"] {
+        std::fs::rename(t.0.join(name), saved.join(name)).unwrap();
+    }
+    assert!(!t.0.join("core.sqlite-journal").try_exists().unwrap());
+    for pass in ["first-bootstrap", "second-reopen"] {
+        SchemaChild::spawn(&t, "missing-acceptance", pass).wait();
+        assert_eq!(std::fs::read(t.0.join(pass)).unwrap(), b"opened");
+        let db = Connection::open_with_flags(t.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        for table in [
+            "artifacts",
+            "validations",
+            "acceptances",
+            "outbox",
+            "outbox_reservations",
+            "outbox_evidence",
+        ] {
+            let retained: usize = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                retained, 0,
+                "rebuilt store recorded {table} for the old request"
+            );
+        }
+        assert_eq!(peer.count("send"), 1);
+        assert_eq!(peer.count("lookup"), 0);
+    }
+    // Keep the newly bootstrapped state separate from the restored store.
+    let bootstrap = t.0.join("bootstrap");
+    std::fs::create_dir(&bootstrap).unwrap();
+    for name in [
+        "core.sqlite",
+        "core.sqlite-wal",
+        "core.sqlite-shm",
+        "core.sqlite-journal",
+    ] {
+        if t.0.join(name).try_exists().unwrap() {
+            std::fs::rename(t.0.join(name), bootstrap.join(name)).unwrap();
+        }
+        if saved.join(name).try_exists().unwrap() {
+            std::fs::rename(saved.join(name), t.0.join(name)).unwrap();
+        }
+    }
+    SchemaChild::spawn(&t, "deliver", "restored").wait();
+    assert_eq!(std::fs::read(t.0.join("restored")).unwrap(), b"opened");
+    let recovered = Outbox::open(t.db()).unwrap().snapshot(&r).unwrap().unwrap();
+    assert_eq!(recovered.state, DeliveryState::Delivered);
+    assert_eq!(recovered.receipt, Some(original));
+    assert_eq!(
+        Store::open(t.db()).unwrap().accepted(&r.accepted).unwrap(),
+        BYTES
+    );
+    assert_eq!(peer.count("send"), 1);
+    assert_eq!(peer.count("lookup"), 1);
 }
 
 #[cfg(unix)]

@@ -31,7 +31,33 @@ cargo test --locked --offline --features delivery-runtime --test outbox refused_
 A macOS 27.2 arm64 APFS run observed `SQLITE_IOERR_WRITE` (778) at both
 write boundaries. This qualifies a kernel-enforced per-process limit. Disk
 exhaustion, storage-device errors, interrupted sync, physical power loss,
-simultaneous loss of all files, and Temporal history loss remain unqualified.
+unrecoverable loss of every file, and Temporal history loss remain unqualified.
+
+## Complete store unavailable with a surviving delivery request
+
+Core can bootstrap a new database when the main file and every sidecar are
+absent. A surviving delivery request still needs exact accepted bytes in the
+current store. The Unix regression commits a reservation, observes the original
+synthetic delivery and stops its worker before acknowledgement. It parks the
+original main, populated WAL and shared memory in the test directory. A fresh
+worker bootstraps the now-empty path. A second worker reopens it. Both reject
+the original caller's request because its acceptance is missing.
+
+After each attempt, independent SQL checks all six artifact, acceptance and
+delivery tables are empty. The destination still holds its original receipt
+and bytes, with one send and zero lookups. Restoring the complete original
+file set lets a fresh worker reconcile that exact receipt with one lookup.
+A mutation that moves the acceptance check past reservation leaves an unexpected
+outbox row and fails the independent SQL assertion.
+
+```sh
+cargo test --locked --offline --features delivery-runtime --test outbox missing_whole_store_rejects_old_request_without_reserving_or_resending -- --exact
+```
+
+The contract covers replay of the surviving request alone. A new empty database
+has no history that distinguishes a lost store from first use. Detecting prior
+occupancy, recovering without the original files, and handling separately
+re-created acceptances require additional independently retained evidence.
 
 ## Main database missing with surviving SQLite sidecars
 
@@ -58,7 +84,7 @@ python3 tools/offline_rust.py test --features artifact-store --test durable_arti
 ```
 
 These cases exercise file displacement and process exit on a local filesystem.
-Power loss, storage-device failure, and loss of the main file and all sidecars
+Power loss, storage-device failure, and reconstructing an irretrievable store
 remain unqualified. Removing a surviving sidecar is outside the procedure.
 
 ## Reservation row recovery in outbox v3
