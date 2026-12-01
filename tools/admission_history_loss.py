@@ -17,6 +17,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any
 
+from tools.history_loss_build import HistoryBuild
 from tools.hygiene import digest as file_digest
 from tools.test_host_runtime import require
 
@@ -208,22 +209,12 @@ def workflow_missing(message: str, *, require_code: bool = True) -> bool:
 
 
 def verified_observer(
-    root: Path, prepared: Path, temporary: Path, manifest: Json
+    root: Path, prepared: Path, temporary: Path, record: HistoryBuild
 ) -> tuple[Json, Json]:
-    with (root / "docs/history-loss-build.json").open() as stream:
-        approved = json.load(stream)
-    require(
-        approved["schema_version"] == 1
-        and approved["runtime"] == manifest
-        and manifest["features"] == "delivery-runtime",
-        "unreviewed runtime or feature",
-    )
-    spec = approved["observer"]
+    spec = record.observer
     source = root / "examples/history_loss_observer.rs"
     require(
-        spec["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
-        and spec["builder_image_id"] == manifest["builder_image_id"]
-        and spec["architecture"] == manifest["builder_architecture"],
+        spec["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest(),
         "observer build record differs from source/runtime",
     )
     executable = temporary / "history-loss-observer"
@@ -358,13 +349,23 @@ def prepared_identity(lane: Any, pins: Json) -> Json:
 
 
 def run_identity(
-    root: Path, platform: Path, manifest: Json, lane: Any, pins: Json
+    root: Path,
+    platform: Path,
+    manifest: Json,
+    lane: Any,
+    pins: Json,
+    record: HistoryBuild,
 ) -> Json:
     from tools.hygiene import source_fingerprint
     from tools.partition_validation import guest_identity, manifests
     from tools.qualify_verified_authority import require_clean_sources
 
+    record.require_current(root)
     revisions = require_clean_sources({"core": root, "platform": platform})
+    require(
+        revisions["core"] == record.commit,
+        "Core checkout changed during identity collection",
+    )
     require(
         revisions["platform"] == "96eb567ef32c68c52c19ea8fd77f11e5340e291b",
         "unreviewed Platform revision",
@@ -431,9 +432,9 @@ def run_identity(
                 "cargo_lock_sha256",
             )
         },
-        "core_build_record_sha256": hashlib.sha256(
-            (root / "docs/history-loss-build.json").read_bytes()
-        ).hexdigest(),
+        "core_build_record_sha256": record.sha256,
+        "core_build_record_blob": record.blob,
+        "core_build_record_commit": record.commit,
         "platform": prepared_identity(lane, pins),
         "runner": runner,
     }

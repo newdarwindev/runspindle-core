@@ -8,20 +8,28 @@ import pathlib
 import subprocess
 import tempfile
 import uuid
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from tools.history_loss_build import HistoryBuild
 
 
 def validate(
-    root: pathlib.Path, prepared: str | pathlib.Path, *, history_loss: bool = False
+    root: pathlib.Path,
+    prepared: str | pathlib.Path,
+    *,
+    history_record: HistoryBuild | None = None,
 ) -> dict[str, Any]:
     root = pathlib.Path(root)
-    if history_loss:
-        declared = json.loads((root / "docs/history-loss-build.json").read_text())[
-            "runtime"
-        ]
+    if history_record is not None:
+        declared = history_record.runtime
     else:
         declared = json.loads((root / "docs/runtime-build.json").read_text())
     manifest = json.loads((pathlib.Path(prepared) / "manifest.json").read_text())
+    if history_record is not None and manifest != declared:
+        raise RuntimeError(
+            "prepared manifest differs from the pinned history-loss record"
+        )
     fields = [
         "image_id",
         "binary_sha256",
@@ -61,6 +69,8 @@ def validate(
     if inventory != declared["dependency_inventory_sha256"]:
         raise RuntimeError("dependency inventory mismatch")
     image = declared["image_id"]
+    if history_record is not None:
+        history_record.require_current(root)
     metadata = json.loads(
         subprocess.check_output(
             ["docker", "image", "inspect", image], text=True, timeout=30

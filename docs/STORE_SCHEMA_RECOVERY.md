@@ -433,6 +433,9 @@ only the fixture registry or child, a canonical original or replacement run
 ID and, for polling, the specific update ID. Query and Update still use Core.
 
 The reviewed record for this test belongs at `docs/history-loss-build.json`.
+Qualification pins the Core commit and reads the regular Git blob once. Both
+repetitions share the parsed record and report its commit, blob ID and byte
+digest. A divergent working copy or moved HEAD invalidates the qualification.
 Review the runtime image, executable, source and inventory hashes plus the helper
 source and executable hashes, architecture and immutable builder ID. The existing
 `docs/runtime-build.json` continues to identify the other qualified feature set.

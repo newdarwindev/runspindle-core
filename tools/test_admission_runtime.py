@@ -23,6 +23,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import admission_history_loss as loss  # noqa: E402
+from tools.history_loss_build import HistoryBuild  # noqa: E402
 from tools.hygiene import digest as file_digest  # noqa: E402
 from tools.runtime_artifact import validate  # noqa: E402
 from tools.test_host_runtime import admission, require, wait  # noqa: E402
@@ -34,12 +35,23 @@ def run(
     core_prepared: str,
     seed: int = 17,
     loss_receipts: list[dict[str, Any]] | None = None,
+    history_record: HistoryBuild | None = None,
 ) -> dict[str, Any]:
-    manifest = validate(ROOT, core_prepared, history_loss=loss_receipts is not None)
-    require(manifest.get("features") == "delivery-runtime", "complete runtime required")
+    if loss_receipts is None:
+        if history_record is not None:
+            raise ValueError(
+                "reviewed history-loss record supplied without the history-loss test"
+            )
+        manifest = validate(ROOT, core_prepared)
+        require(
+            manifest.get("features") == "delivery-runtime", "complete runtime required"
+        )
+    else:
+        history_record = history_record or HistoryBuild.read(ROOT)
+        history_record.require_current(ROOT)
     path = Path(platform) / "tools/temporal_lane.py"
     lane_bytes = path.read_bytes()
-    if loss_receipts is not None:
+    if history_record is not None:
         # Platform 96eb567 owns all server, volume and network lifecycle in this test.
         pins = Path(platform) / "temporal/dependencies.json"
         require(
@@ -56,11 +68,12 @@ def run(
         directory = Path(temporary) / "effects"
         directory.mkdir()
         mounts = loss.mount(directory)
-        if loss_receipts is not None:
+        if history_record is not None:
             observer_mount, observer_identity = loss.verified_observer(
-                ROOT, Path(core_prepared), Path(temporary), manifest
+                ROOT, Path(core_prepared), Path(temporary), history_record
             )
             mounts.append(observer_mount)
+            manifest = validate(ROOT, core_prepared, history_record=history_record)
         request: dict[str, Any] = {
             "version": "runspindle.integration.v1",
             "admission": admission(seed),
@@ -110,9 +123,14 @@ def run(
                 )
                 return worker_id
 
-            if loss_receipts is not None:
+            if history_record is not None:
                 identity = loss.run_identity(
-                    ROOT, Path(platform), manifest, lane, module.read_pins()
+                    ROOT,
+                    Path(platform),
+                    manifest,
+                    lane,
+                    module.read_pins(),
+                    history_record,
                 )
             registry = "admission-registry"
             w = worker()
@@ -282,7 +300,7 @@ def run(
                 len(starts) == 2, "duplicate child workflow after admission recovery"
             )
 
-            if loss_receipts is not None:
+            if history_record is not None:
                 wait(
                     lambda: client({"command": "host_registry", **locator}),
                     lambda s: next_reply["job_id"] in s["terminal"],
@@ -356,7 +374,7 @@ def run(
                 "closed_registry_start": "denied_original_history_and_effects_retained",
                 "native_wire": "blocked",
             }
-        if loss_receipts is not None:
+        if history_record is not None and loss_receipts is not None:
             histories[registry] = closed_registry
             receipt = loss.replacement_cases(
                 lambda: module.Lane(platform_prepared),
@@ -376,7 +394,12 @@ def run(
             require(
                 identity
                 == loss.run_identity(
-                    ROOT, Path(platform), manifest, lane, module.read_pins()
+                    ROOT,
+                    Path(platform),
+                    manifest,
+                    lane,
+                    module.read_pins(),
+                    history_record,
                 ),
                 "source, build record or runner identity changed during qualification",
             )
@@ -409,12 +432,14 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     receipts: list[dict[str, Any]] | None = [] if args.history_loss else None
+    record = HistoryBuild.read(ROOT) if args.history_loss else None
     results = [
         run(
             args.platform,
             args.platform_prepared,
             args.core_prepared,
             loss_receipts=receipts,
+            history_record=record,
         )
         for _ in range(2)
     ]
@@ -426,6 +451,8 @@ if __name__ == "__main__":
         "normalized_outcome": results[0],
         "live_acceptance": "not_run",
     }
+    if record is not None:
+        record.require_current(ROOT)
     if receipts is not None:
         report["history_loss_evidence"] = receipts
     Path(args.report).write_text(json.dumps(report, indent=2) + "\n")
