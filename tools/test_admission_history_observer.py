@@ -113,7 +113,9 @@ class ReviewedBuild(unittest.TestCase):
         self.assertEqual(record.sha256, hashlib.sha256(self.raw).hexdigest())
         self.assertEqual(record.runtime, build_document()["runtime"])
         self.assertEqual(record.observer, build_document()["observer"])
-        self.record.write_bytes(self.raw.replace(b"delivery-runtime", b"delivery-runtimE"))
+        self.record.write_bytes(
+            self.raw.replace(b"delivery-runtime", b"delivery-runtimE")
+        )
         self.denied_before_runtime_validation()
         git(self.root, "update-index", "--assume-unchanged", "--", RECORD)
         self.assertEqual(git(self.root, "status", "--porcelain"), "")
@@ -173,12 +175,18 @@ class HistoryObserver(unittest.TestCase):
             )
 
     def test_error_must_identify_a_missing_workflow_execution(self) -> None:
+        workflow, run = "admission-registry", "c0a801fa-1234-4abc-8fab-123456abcdef"
         missing = (
-            "Workflow executionsRow not found.  WorkflowId: registry, RunId: missing"
+            f"Workflow executionsRow not found.  WorkflowId: {workflow}, RunId: {run}"
         )
         explicit = "rpc error: code = NotFound desc = " + missing
-        cli = subprocess.CompletedProcess(["temporal"], 1, "", explicit)
-        self.assertEqual(loss.cli_missing(cli), explicit)
+
+        def cli(msg: str, code: int = 1) -> str:
+            return loss.cli_missing(
+                subprocess.CompletedProcess(["temporal"], code, "", msg), workflow, run
+            )
+
+        self.assertEqual(cli(explicit), explicit)
 
         def failure(message: str) -> str:
             raise RuntimeError(message)
@@ -187,13 +195,11 @@ class HistoryObserver(unittest.TestCase):
             "client failed with exit 1: Error: code: 'Some requested entity was not found', message: "
             + missing
         )
-        self.assertEqual(loss.core_missing(lambda: failure(tonic)), tonic)
+        self.assertEqual(
+            loss.core_missing(lambda: failure(tonic), workflow, run), tonic
+        )
         with self.assertRaises(AssertionError):
-            loss.core_missing(lambda: {"status": "denied"})
-        with self.assertRaises(AssertionError):
-            loss.core_missing(
-                lambda: failure("client failed with exit 1: code: Internal " + missing)
-            )
+            loss.core_missing(lambda: {"status": "denied"}, workflow, run)
         for contradictory in (
             "Internal",
             "PermissionDenied",
@@ -210,9 +216,7 @@ class HistoryObserver(unittest.TestCase):
                 "code: " + contradictory + " wrapped " + explicit,
             ):
                 with self.subTest(msg=msg), self.assertRaises(AssertionError):
-                    loss.cli_missing(
-                        subprocess.CompletedProcess(["temporal"], 1, "", msg)
-                    )
+                    cli(msg)
         for code, msg in [
             (0, explicit),
             (1, missing),
@@ -220,24 +224,36 @@ class HistoryObserver(unittest.TestCase):
             (1, "context deadline exceeded"),
             (1, "rpc error: code = Unavailable: " + missing),
             (1, "No such container"),
+            (1, "code = NotFound: Workflow execution not found"),
         ]:
             with self.subTest(msg=msg), self.assertRaises(AssertionError):
-                loss.cli_missing(
-                    subprocess.CompletedProcess(["temporal"], code, "", msg)
-                )
+                cli(msg, code)
 
     def test_statusless_cli_needs_independent_typed_workflow_not_found(self) -> None:
+        workflow, run = "admission-registry", "c0a801fa-1234-4abc-8fab-123456abcdef"
         message = "Workflow execution not found"
-        cli = subprocess.CompletedProcess(["temporal"], 1, "", "Error: " + message)
-        typed: loss.Json = {"grpc_status": 5, "observation": {"message": message}}
-        self.assertEqual(loss.cli_missing(cli, typed), "Error: " + message)
+        typed: loss.Json = {
+            "workflow_id": workflow,
+            "run_id": run,
+            "namespace": "default",
+            "grpc_status": 5,
+            "observation": {"message": message},
+        }
+
+        def cli(text: str, rpc: loss.Json) -> str:
+            return loss.cli_missing(
+                subprocess.CompletedProcess(["temporal"], 1, "", text),
+                workflow,
+                run,
+                rpc,
+            )
+
+        self.assertEqual(cli(message, typed), message)
         for code in (0, 1, 3, 7, 9, 13, 16, False, "5"):
             with self.subTest(code=code), self.assertRaises(AssertionError):
-                loss.cli_missing(cli, dict(typed, grpc_status=code))
+                cli(message, dict(typed, grpc_status=code))
         with self.assertRaises(AssertionError):
-            loss.cli_missing(
-                cli, dict(typed, observation={"message": "update not found"})
-            )
+            cli(message, dict(typed, observation={"message": "update not found"}))
         for suffix in (
             "; caused by code: Internal",
             "; grpc-status=7",
@@ -245,10 +261,77 @@ class HistoryObserver(unittest.TestCase):
             "; code: ?",
         ):
             with self.subTest(suffix=suffix), self.assertRaises(AssertionError):
-                loss.cli_missing(
-                    subprocess.CompletedProcess(["temporal"], 1, "", message + suffix),
-                    typed,
+                cli(message + suffix, typed)
+
+    def test_cli_typed_and_core_error_details_must_match_the_requested_execution(
+        self,
+    ) -> None:
+        workflow = "admission-registry"
+        run = "c0a801fa-1234-4abc-8fab-123456abcdef"
+        replacement = "8794bfcd-1901-47c9-8b42-5633130ead24"
+        generic = "workflow execution not found"
+        typed: loss.Json = {
+            "method": "show",
+            "namespace": "default",
+            "workflow_id": workflow,
+            "run_id": run,
+            "grpc_status": 5,
+            "observation": {"message": generic},
+        }
+
+        def cli(message: str, rpc: loss.Json) -> str:
+            return loss.cli_missing(
+                subprocess.CompletedProcess(["temporal"], 1, "", message),
+                workflow,
+                run,
+                rpc,
+            )
+
+        def core(message: str) -> str:
+            def command() -> None:
+                raise RuntimeError(
+                    "client failed with exit 1: code: NotFound, message: " + message
                 )
+
+            return loss.core_missing(command, workflow, run, typed)
+
+        for message in (
+            generic,
+            f"Workflow execution with RunId {run} not found",
+            f'Workflow execution with RunId "{run}" not found',
+            f"{generic}; workflow execution ID: {workflow}, run ID: {run}.",
+            f"Workflow executionsRow not found. WorkflowId: {workflow}, RunId: {run}",
+            f'{generic} for workflow ID "{workflow}" and run ID "{run}"',
+        ):
+            with self.subTest(valid=message):
+                self.assertEqual(
+                    cli(message, dict(typed, observation={"message": message})), message
+                )
+                self.assertIn(message, core(message))
+        for message in (
+            f"Workflow execution with RunId {replacement} not found",
+            f"{generic}; workflow execution ID: other-workflow",
+            f"Workflow executionsRow not found. WorkflowId: other-workflow, RunId: {replacement}",
+            f"Workflow executionsRow not found. WorkflowId: {workflow}, RunId: {replacement}",
+            f"Workflow executionsRow not found. WorkflowId: other-workflow, RunId: {run}",
+            f'{generic} for workflow ID "{workflow}" and run ID "{replacement}"',
+            generic + r"; details: {\"workflow_id\":\"other-workflow\"}",
+            f"{generic}; RunId: {run}; nested RunId: {replacement}",
+            generic + "; RunId:",
+        ):
+            with self.subTest(cli=message), self.assertRaises(AssertionError):
+                cli(message, typed)
+            with self.subTest(typed=message), self.assertRaises(AssertionError):
+                cli(generic, dict(typed, observation={"message": message}))
+            with self.subTest(core=message), self.assertRaises(AssertionError):
+                core(message)
+        for different in (
+            dict(typed, workflow_id="other-workflow"),
+            dict(typed, run_id=replacement),
+            dict(typed, namespace="other"),
+        ):
+            with self.subTest(envelope=different), self.assertRaises(AssertionError):
+                cli(generic, different)
 
     def test_exec_uses_only_the_observed_worker_and_full_locator(self) -> None:
         class Lane:

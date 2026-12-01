@@ -174,7 +174,37 @@ STATUS_FIELD = re.compile(
 NOT_FOUND = {"5", "notfound", "some requested entity was not found"}
 
 
-def workflow_missing(message: str, *, require_code: bool = True) -> bool:
+LOCATOR_LABEL = re.compile(r"\b(workflow(?:[ _-]*execution)?|run)[ _-]*id\b", re.I)
+LOCATOR_VALUE = re.compile(
+    r"""(?:["']?\s*[:=]\s*|\s+)(?:"([^"]*)"|'([^']*)'|([^\s,;)}\]"']+))"""
+)
+
+
+def workflow_missing(
+    message: str,
+    workflow: str,
+    run: str,
+    *,
+    require_code: bool = True,
+    require_locator: bool = False,
+) -> bool:
+    # tonic may quote the server's detail inside its own diagnostic.
+    detail = message.replace(r"\"", '"').replace(r"\'", "'")
+    seen = set()
+    expected = {"workflow": workflow, "run": run}
+    for label in LOCATOR_LABEL.finditer(detail):
+        field = "run" if label[1].lower() == "run" else "workflow"
+        match = LOCATOR_VALUE.match(detail, label.end())
+        if not match:
+            return False
+        value = next(item for item in match.groups() if item is not None)
+        if match[3] is not None:
+            value = value.removesuffix(".")
+        if value != expected[field]:
+            return False
+        seen.add(field)
+    if require_locator and seen != expected.keys():
+        return False
     codes = [
         next(value for value in match.groups() if value is not None).casefold()
         for match in STATUS_FIELD.finditer(message)
@@ -201,8 +231,8 @@ def workflow_missing(message: str, *, require_code: bool = True) -> bool:
     return bool(
         re.search(
             r"\bworkflow (?:executionsRow not found\b|execution not found\b|"
-            r"execution with RunId [0-9a-f-]{36} not found\b)",
-            message,
+            r"""execution with run[ _-]*id\s+["']?[0-9a-f-]{36}["']?\s+not found\b)""",
+            detail,
             re.I,
         )
     )
@@ -276,17 +306,34 @@ def rpc_ok(report: Json) -> None:
     )
 
 
-def cli_missing(result: CompletedProcess[str], typed: Json | None = None) -> str:
+def corroborate(typed: Json, workflow: str, run: str) -> None:
+    require(
+        typed["namespace"] == "default"
+        and typed["workflow_id"] == workflow
+        and typed["run_id"] == run
+        and type(typed["grpc_status"]) is int
+        and typed["grpc_status"] == 5
+        and workflow_missing(
+            typed["observation"]["message"], workflow, run, require_code=False
+        ),
+        "typed RPC did not observe NotFound for the requested workflow execution",
+    )
+
+
+def cli_missing(
+    result: CompletedProcess[str], workflow: str, run: str, typed: Json | None = None
+) -> str:
     if typed is not None:
-        require(
-            type(typed["grpc_status"]) is int
-            and typed["grpc_status"] == 5
-            and workflow_missing(typed["observation"]["message"], require_code=False),
-            "typed RPC did not observe workflow NotFound",
-        )
+        corroborate(typed, workflow, run)
     require(
         result.returncode == 1
-        and workflow_missing(result.stderr, require_code=typed is None),
+        and workflow_missing(
+            result.stderr,
+            workflow,
+            run,
+            require_code=typed is None,
+            require_locator=typed is None,
+        ),
         "expected matching workflow NotFound from Temporal CLI: "
         + result.stderr.strip(),
     )
@@ -295,17 +342,24 @@ def cli_missing(result: CompletedProcess[str], typed: Json | None = None) -> str
 
 def missing_poll(lane: Any, worker: str, registry: str, run: str, update: str) -> Json:
     typed = probe(lane, worker, "poll", registry, run, update)
-    message = cli_missing(update_poll(lane, registry, run, update, check=False), typed)
+    message = cli_missing(
+        update_poll(lane, registry, run, update, check=False), registry, run, typed
+    )
     return {"rpc": typed, "cli": message}
 
 
-def core_missing(run_command: Callable[[], Any]) -> str:
+def core_missing(
+    run_command: Callable[[], Any], workflow: str, run: str, typed: Json | None = None
+) -> str:
+    if typed is not None:
+        corroborate(typed, workflow, run)
     try:
         run_command()
     except RuntimeError as exc:
         error = str(exc)
         require(
-            error.startswith("client failed with exit 1:") and workflow_missing(error),
+            error.startswith("client failed with exit 1:")
+            and workflow_missing(error, workflow, run, require_locator=typed is None),
             "expected missing workflow execution from Core: " + error,
         )
         return error
@@ -331,7 +385,10 @@ def inspect_missing(lane: Any, worker: str, runs: dict[str, str]) -> Json:
                 "8s",
                 check=False,
             )
-            results[workflow][method] = {"rpc": typed, "cli": cli_missing(cli, typed)}
+            results[workflow][method] = {
+                "rpc": typed,
+                "cli": cli_missing(cli, workflow, run, typed),
+            }
     return results
 
 
@@ -591,7 +648,15 @@ def replacement_cases(
             query = {"command": "host_registry", **old}
             admit = {"command": "admit_host", **old, "request": attempted}
             # These clients cannot start a workflow, and run before the explicit fixture bootstrap.
-            before = [core_missing(lambda: command(q)) for q in (query, admit)]
+            before = [
+                core_missing(
+                    lambda: command(q),
+                    registry,
+                    runs[registry],
+                    missing[registry]["show"]["rpc"],
+                )
+                for q in (query, admit)
+            ]
             prior_poll = missing_poll(lane, worker_id, registry, runs[registry], update)
             replacement = command({"command": "start_host", "registry_id": registry})[
                 "run_id"
@@ -602,7 +667,15 @@ def replacement_cases(
                 command(current_query) == empty, "replacement registry was populated"
             )
             after_bootstrap = inspect_missing(lane, worker_id, runs)
-            after = [core_missing(lambda: command(q)) for q in (query, admit)]
+            after = [
+                core_missing(
+                    lambda: command(q),
+                    registry,
+                    runs[registry],
+                    after_bootstrap[registry]["show"]["rpc"],
+                )
+                for q in (query, admit)
+            ]
             require(
                 command(current_query) == empty, "stale submission changed replacement"
             )

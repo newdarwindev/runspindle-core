@@ -453,8 +453,9 @@ python3 -B tools/test_admission_runtime.py --history-loss \
 
 Temporal CLI 1.10.0 can render a typed error as plain text. The test requires
 the matching raw Describe, GetHistory or Poll RPC to return gRPC status 5 and a
-workflow-specific missing-execution detail. An explicit conflicting CLI status
-fails. For original and replacement positive controls the raw response must
+workflow-specific missing-execution detail. Every explicit workflow and run
+identifier in CLI, typed and Core errors must match the requested execution.
+An explicit conflicting status or locator fails. For original and replacement positive controls the raw response must
 identify the expected execution, and the completed update must return the
 known outcome. No server result has been recorded for this new test.
 
