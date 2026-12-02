@@ -336,6 +336,14 @@ and how to establish its prior use after history loss remain open. The caller mu
 another existing run selects that run. `native` and `cancel_native` still address a child
 by deterministic job ID, and generic `history` reads only by workflow ID.
 
+For a future composition pin, the offline `host-registry-capabilities` query
+returns an exact versioned marker for both run-pinned commands. A caller can
+check the installed executable before starting Temporal and must fail closed on
+an absent, failed or different marker. The current composition pin predates
+this command and requires its separately reviewed legacy request shape. The
+capability query, Rust command tests, scaffold and formatting passed locally on
+this candidate; installed service recovery remains unrun.
+
 The `host_registry` binary tests use the pinned SDK's in-process callback
 transport to decode the serialized query, update and poll protobufs. They cover
 invalid input, missing history, a changed response run and typed results on the

@@ -20,6 +20,18 @@ use temporalio_common::protos::temporal::api::{
 const ORIGINAL: &str = "9e3676b0-7636-4401-b456-a659b913b2bd";
 const OTHER: &str = "8794bfcd-1901-47c9-8b42-5633130ead24";
 
+#[test]
+fn capability_identifies_both_run_pinned_commands() {
+    assert_eq!(
+        super::capabilities(),
+        json!({
+            "version": "runspindle.host-registry-capabilities.v1",
+            "admit_host": "pinned-run-id-v1",
+            "host_registry": "pinned-run-id-v1"
+        })
+    );
+}
+
 fn command(name: &str) -> Value {
     let mut cmd = json!({"command": name, "registry_id": "host-registry", "run_id": ORIGINAL});
     if name == "admit_host" {

@@ -3,6 +3,14 @@ use serde::{de::Error, Deserialize, Deserializer};
 use temporalio_client::{Client, NamespacedClient, WorkflowExecutionInfo, WorkflowHandle};
 use uuid::Uuid;
 
+pub(super) fn capabilities() -> serde_json::Value {
+    serde_json::json!({
+        "version": "runspindle.host-registry-capabilities.v1",
+        "admit_host": "pinned-run-id-v1",
+        "host_registry": "pinned-run-id-v1"
+    })
+}
+
 pub(super) fn registry_id<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     let id = String::deserialize(input)?;
     if !runspindle_core::runtime::valid_id(&id) {
