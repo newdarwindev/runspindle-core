@@ -154,13 +154,16 @@ def run(
 
             w = worker()
             registry = f"host-registry-{seed}"
-            client({"command": "start_host", "registry_id": registry})
+            registry_run = client({"command": "start_host", "registry_id": registry})[
+                "run_id"
+            ]
+            locator = {"registry_id": registry, "run_id": registry_run}
 
             def admit() -> Any:
                 return client(
                     {
                         "command": "admit_host",
-                        "registry_id": registry,
+                        **locator,
                         "request": request,
                     }
                 )
@@ -182,9 +185,7 @@ def run(
             bad = json.loads(json.dumps(request))
             bad["admission"]["host_id"] = "other-host"
             require(
-                client(
-                    {"command": "admit_host", "registry_id": registry, "request": bad}
-                )["status"]
+                client({"command": "admit_host", **locator, "request": bad})["status"]
                 == "denied",
                 "changed authority accepted",
             )
@@ -317,7 +318,7 @@ def run(
                 next_reply = client(
                     {
                         "command": "admit_host",
-                        "registry_id": registry,
+                        **locator,
                         "request": next_request,
                     }
                 )
@@ -371,7 +372,7 @@ def run(
                 race_reply = client(
                     {
                         "command": "admit_host",
-                        "registry_id": registry,
+                        **locator,
                         "request": race_request,
                     }
                 )

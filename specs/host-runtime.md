@@ -43,6 +43,22 @@ The exact prepared runtime registers both workflow families for separate tests
 and same-version replay. No upgrade/replay compatibility with prior histories is
 claimed.
 
+For `admit_host` and `host_registry`, supply the same `registry_id` and the
+original `run_id` returned by `start_host`. The development namespace is
+`default`. Run IDs use the canonical lowercase, hyphenated, non-nil UUID form.
+A missing original run or an update response selecting a different run stops
+recovery. Existing callers must retain the start receipt before submitting
+work. `start_host` remains an explicit bootstrap command. These two registry
+commands do not authorize starting a replacement. Child queries and cancellation
+still use the child job ID.
+
+The offline `host-registry-capabilities` command returns
+`runspindle.host-registry-capabilities.v1` with `admit_host` and `host_registry`
+both set to `pinned-run-id-v1`. It accepts no target or configuration and does
+not connect to Temporal. An installed caller can require this exact response
+before starting its service. Absence or error is not permission to try an
+unpinned registry request.
+
 Core retains an accepted Temporal cancellation request independently of host
 observation state. Queries project Requested while the host action is pending.
 When a held actual terminal observation wins the race, core retains that outcome
