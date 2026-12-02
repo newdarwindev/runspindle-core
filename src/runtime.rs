@@ -375,8 +375,13 @@ impl Ports {
                     reply.status = PortStatus::Unknown;
                     return Ok(reply);
                 };
-                let receipt: PortReply = serde_json::from_slice(&bytes)?;
-                if receipt.binding != call.admission.binding
+                let Ok(receipt) = serde_json::from_slice::<PortReply>(&bytes) else {
+                    reply.status = PortStatus::Unknown;
+                    return Ok(reply);
+                };
+                // Launch persists Running before returning any acknowledgment.
+                if receipt.status != PortStatus::Running
+                    || receipt.binding != call.admission.binding
                     || receipt.native_session_id.as_deref() != Some(&script.native_session_id)
                     || call
                         .native_session_id
