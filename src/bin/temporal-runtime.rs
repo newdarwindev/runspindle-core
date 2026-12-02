@@ -260,6 +260,12 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", smoke::run()?);
         return Ok(());
     }
+    #[cfg(feature = "host-runtime")]
+    if args.get(1).map(String::as_str) == Some("host-registry-capabilities") {
+        anyhow::ensure!(args.len() == 2, "capability query accepts no configuration");
+        println!("{}", host_registry::capabilities());
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("replay") {
         let path = args
             .get(2)
