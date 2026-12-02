@@ -8,6 +8,7 @@ import hashlib
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -75,7 +76,10 @@ def prepare(
     directory: pathlib.Path | str,
     acquire: bool = False,
     features: str = "temporal-runtime",
+    history_loss_observer: bool = False,
 ) -> dict[str, Any]:
+    if history_loss_observer and (features != "delivery-runtime" or acquire):
+        raise RuntimeError("history-loss preparation requires offline delivery-runtime")
     directory = pathlib.Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     pins = json.loads((ROOT / "temporal/toolchain.json").read_text())
@@ -245,6 +249,8 @@ def prepare(
     target = ROOT / "local/linux-target"
     target.mkdir(parents=True, exist_ok=True)
     registry = pathlib.Path.home() / ".cargo/registry"
+    observer_source = ROOT / "examples/history_loss_observer.rs"
+    observer_before = sha(observer_source) if history_loss_observer else None
     before_sources = source_hashes()
     run(
         [
@@ -274,6 +280,11 @@ def prepare(
             features,
             "--target-dir",
             "local/linux-target",
+            *(
+                ["--bin", "temporal-runtime", "--example", "history_loss_observer"]
+                if history_loss_observer
+                else []
+            ),
         ]
     )
     if before_sources != source_hashes():
@@ -368,6 +379,25 @@ def prepare(
         "operational_acceptance": "not_run",
     }
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if history_loss_observer:
+        if sha(observer_source) != observer_before:
+            raise RuntimeError("observer source changed during preparation")
+        executable = directory / "history-loss-observer"
+        shutil.copyfile(target / "debug/examples/history_loss_observer", executable)
+        executable.chmod(0o555)
+        history_build_record = {
+            "schema_version": 1,
+            "runtime": manifest,
+            "observer": {
+                "source_sha256": observer_before,
+                "binary_sha256": sha(executable),
+                "builder_image_id": builder,
+                "architecture": architecture,
+            },
+        }
+        (directory / "history-loss-build.json").write_text(
+            json.dumps(history_build_record, indent=2) + "\n"
+        )
     print(json.dumps(manifest))
     return manifest
 
@@ -389,5 +419,10 @@ if __name__ == "__main__":
         ],
         default="temporal-runtime",
     )
+    p.add_argument(
+        "--history-loss-observer",
+        action="store_true",
+        help="also prepare the separate read-only diagnostic example",
+    )
     a = p.parse_args()
-    prepare(a.directory, a.acquire, a.features)
+    prepare(a.directory, a.acquire, a.features, a.history_loss_observer)

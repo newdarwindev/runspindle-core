@@ -353,7 +353,7 @@ original execution. These tests require no server. Run them with:
 cargo test --locked --offline --features delivery-runtime --bin temporal-runtime host_registry
 ```
 
-**Pending disposable server test.** Extend `tools/test_admission_runtime.py`
+**Disposable server test awaiting execution.** Run `tools/test_admission_runtime.py --history-loss`
 on platform `96eb567ef32c68c52c19ea8fd77f11e5340e291b` with the existing
 prepared `delivery-runtime` client/worker and synthetic Host/peer. Keep the
 original checkout and store untouched.
@@ -399,6 +399,82 @@ exact `delivery-runtime` features. No history-loss server receipt exists for
 this diagnostic. Replacing a fresh test volume would qualify only whole-store
 loss with surviving external effects. Individual history corruption, retention
 expiry, and physical power loss each require their own evidence.
+
+### Running the history-loss regression
+
+The opt-in test uses the existing synthetic Host admission workload. Each of
+its two repetitions closes the first Platform lane before creating three new
+lanes. SQLite backup copies the quiescent Host and peer databases into each
+worker's private mount. Only the observer retains the original histories.
+Before and after explicit replacement bootstrap, the test requires the old
+Core Query and Update to fail with a workflow-specific gRPC NotFound. It also
+polls a known completed update through the pinned Temporal CLI. The replacement
+receives one deliberately invalid control update with that same update ID after
+the stale admission test. Polling this marker on the replacement must succeed,
+and its recorded outcome must be denied. The old run's poll must still fail.
+
+The observer checks the replacement history for unexpected accepted updates,
+scheduled activities, children and timers. It compares the whole Host state row,
+every peer call, and every session before and after worker teardown. The JSON
+report retains original run IDs and histories, exact-run Describe and GetHistory observations
+before and after replacement, Core and Platform revisions and prepared image/binary
+hashes, the verified Strix guest closures when present, volume names, negative responses,
+replacement history hashes and the original effect observations. All fixtures
+use scripted current authority and disposable local peer data.
+
+Prepare the synthetic Core runtime and its separate read-only Cargo example in
+an independently admitted disposable Linux builder using the source-bound Cargo
+cache, pinned builder and verified SDK archive. This command builds offline.
+For the x64 archive-config builder, PR #46 qualified `DOCKER_BUILDKIT=0` for
+Core packaging. Scope that setting to this command.
+
+```sh
+DOCKER_BUILDKIT=0 python3 -B tools/prepare_temporal_runtime.py \
+  --directory "$CORE_PREPARED" --features delivery-runtime --history-loss-observer
+```
+
+Preparation stages `manifest.json`, `history-loss-observer` and a candidate
+`history-loss-build.json` in the prepared directory. The example has no runtime
+CLI entry point. It is mounted read-only in the owned worker and makes a single
+generated gRPC call to the private Temporal endpoint per invocation. It accepts
+only the fixture registry or child, a canonical original or replacement run
+ID and, for polling, the specific update ID. Query and Update still use Core.
+
+The reviewed record for this test belongs at `docs/history-loss-build.json`.
+Qualification pins the Core commit and reads the regular Git blob once. Both
+repetitions share the parsed record and report its commit, blob ID and byte
+digest. A divergent working copy or moved HEAD invalidates the qualification.
+Review the runtime image, executable, source and inventory hashes plus the helper
+source and executable hashes, architecture and immutable builder ID. The existing
+`docs/runtime-build.json` continues to identify the other qualified feature set.
+Until a reviewed record exists, this service test is blocked. The report includes
+the reviewed record's digest and observed source, image, helper and runner
+identities. The protected review must bind the report to the exact source and
+guest. Use default BuildKit for the Platform lane, including its preparation
+from the verified CLI archive and license. The prepared test command is
+
+```sh
+python3 -B tools/test_admission_runtime.py --history-loss \
+  --platform "$PLATFORM" --platform-prepared "$PLATFORM_PREPARED" \
+  --core-prepared "$CORE_PREPARED" --report "$REPORT"
+```
+
+Temporal CLI 1.10.0 can render a typed error as plain text. The test requires
+the matching raw Describe, GetHistory or Poll RPC to return gRPC status 5 and a
+workflow-specific missing-execution detail. Every explicit workflow and run
+identifier in CLI, typed and Core errors must match the requested execution.
+An explicit conflicting status or locator fails. For original and replacement positive controls the raw response must
+identify the expected execution, and the completed update must return the
+known outcome. No server result has been recorded for this new test.
+
+The standalone observer controls run with
+`python3 -B tools/test_admission_history_observer.py`. They use real SQLite
+files and synthetic protocol fixtures. The separate locked SDK tests above
+cover Core's accepted-update Poll after a nonterminal server reply. The CLI and typed
+polls check server state across replacement. The test does not restore lost
+admission history, supply authority to bootstrap a new production registry,
+pin native child query or cancellation commands, or simulate selective history
+expiry or corruption.
 
 ## Admission authority schema
 
