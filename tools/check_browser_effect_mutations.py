@@ -118,7 +118,14 @@ def run_case(
 ) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory(prefix="core-browser-effect-source-") as directory:
         root = pathlib.Path(directory)
-        for item in ("Cargo.toml", "Cargo.lock", "src", "tests", "fixtures"):
+        for item in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "src",
+            "tests",
+            "examples",
+            "fixtures",
+        ):
             original = ROOT / item
             destination = root / item
             if original.is_dir():

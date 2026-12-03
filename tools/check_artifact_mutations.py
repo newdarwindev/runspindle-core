@@ -43,7 +43,7 @@ for name, (old, new) in mutations.items():
         tempfile.TemporaryDirectory(prefix="core-artifact-mutation-") as directory,
     ):
         root = pathlib.Path(directory)
-        for name_or_path in ("Cargo.toml", "Cargo.lock", "src", "tests"):
+        for name_or_path in ("Cargo.toml", "Cargo.lock", "src", "tests", "examples"):
             p = ROOT / name_or_path
             q = root / name_or_path
             shutil.copytree(p, q) if p.is_dir() else shutil.copyfile(p, q)
