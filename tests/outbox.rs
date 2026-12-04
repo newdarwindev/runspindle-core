@@ -2137,7 +2137,7 @@ fn wire_seed(temp: &Temp, request: &DeliveryRequest, fault: &str) {
     .unwrap();
     std::fs::write(temp.0.join("fault.txt"), fault).unwrap();
 }
-fn wire_effect_counts(temp: &Temp) {
+fn wire_effect_counts(temp: &Temp, expected_content: &[u8]) {
     let peer = Connection::open(temp.0.join("service.db")).unwrap();
     for action in ["allocate", "upload", "complete"] {
         let calls: u64 = peer
@@ -2149,10 +2149,14 @@ fn wire_effect_counts(temp: &Temp) {
             .unwrap();
         assert_eq!(calls, 1, "{action} must never repeat");
     }
+    let files: u64 = peer
+        .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(files, 1);
     let bytes: Vec<u8> = peer
         .query_row("SELECT content FROM files", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(bytes, BYTES);
+    assert_eq!(bytes, expected_content);
 }
 #[test]
 #[ignore = "requires explicitly pinned local Tether source, actual journals and isolated SQL HTTP fixture"]
@@ -2175,7 +2179,18 @@ fn actual_tether_journals_wire_readback_and_lost_ack() {
         let (ok, second) = wire_step(&temp, &source);
         assert!(ok);
         assert_eq!(second.state, DeliveryState::Delivered);
-        wire_effect_counts(&temp);
+        wire_effect_counts(&temp, BYTES);
+        let peer = Connection::open(temp.0.join("service.db")).unwrap();
+        let exact: u64 = peer
+            .query_row(
+                "SELECT count(*) FROM files WHERE content=?1 AND name='result.bin'
+                 AND channel='C100' AND thread='1700000000.000001'
+                 AND text='Synthetic accepted artifact' AND message='1700000001.000002'",
+                [BYTES],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exact, 1, "expected one exact share in the original thread");
     }
 }
 #[test]
@@ -2184,15 +2199,30 @@ fn actual_tether_wrong_thread_and_conflict_never_retarget() {
     let source = PathBuf::from(
         std::env::var("RUNSPINDLE_TETHER_WIRE_SOURCE").expect("explicit Tether source required"),
     );
-    for field in ["thread", "message"] {
+    let mut altered = BYTES.to_vec();
+    altered[0] ^= 1;
+    for field in ["thread", "message", "content"] {
         let temp = Temp::new();
         let request = tether_request(&temp);
         wire_seed(&temp, &request, "lost:bridge-response");
         assert_eq!(wire_step(&temp, &source).1.state, DeliveryState::Unknown);
         std::fs::write(temp.0.join("fault.txt"), "").unwrap();
         let peer = Connection::open(temp.0.join("service.db")).unwrap();
-        peer.execute(&format!("UPDATE files SET {field}='1700000999.000001'"), [])
-            .unwrap();
+        let expected_content = if field == "content" {
+            assert_eq!(
+                peer.execute("UPDATE files SET content=?1", [&altered])
+                    .unwrap(),
+                1
+            );
+            altered.as_slice()
+        } else {
+            assert_eq!(
+                peer.execute(&format!("UPDATE files SET {field}='1700000999.000001'"), [])
+                    .unwrap(),
+                1
+            );
+            BYTES
+        };
         drop(peer);
         let (_, state) = wire_step(&temp, &source);
         assert_eq!(state.state, DeliveryState::Unknown);
@@ -2201,8 +2231,9 @@ fn actual_tether_wrong_thread_and_conflict_never_retarget() {
             assert!(state.conflict);
         }
         let (_, repeated) = wire_step(&temp, &source);
+        assert_eq!(repeated.state, DeliveryState::Unknown);
         assert!(repeated.receipt.is_none());
-        wire_effect_counts(&temp);
+        wire_effect_counts(&temp, expected_content);
     }
 }
 
@@ -2222,7 +2253,7 @@ fn actual_tether_revocation_after_lost_ack_cannot_deliver_or_retry() {
     assert!(!ok);
     assert_eq!(state.state, DeliveryState::Unknown);
     assert!(state.receipt.is_none());
-    wire_effect_counts(&temp);
+    wire_effect_counts(&temp, BYTES);
 }
 
 struct ResolutionWirePeer {
@@ -2492,7 +2523,7 @@ fn retained_wire_conflicts(temp: &Temp) {
             .unwrap(),
         1
     );
-    wire_effect_counts(temp);
+    wire_effect_counts(temp, BYTES);
 }
 #[test]
 #[ignore = "requires exact Tether resolution source and isolated synthetic resolver authority"]

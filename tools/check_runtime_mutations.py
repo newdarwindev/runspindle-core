@@ -86,7 +86,7 @@ def main():
             directory = pathlib.Path(tmp)
             for f in ["Cargo.toml", "Cargo.lock"]:
                 shutil.copyfile(ROOT / f, directory / f)
-            for f in ["src", "tests"]:
+            for f in ["src", "tests", "examples"]:
                 shutil.copytree(ROOT / f, directory / f)
             cli_case = name == "closed_admission_registry_reused"
             host_case = name == "stale_actor_rebound"

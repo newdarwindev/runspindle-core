@@ -317,11 +317,20 @@ fn invalid_validation_metadata_never_invokes_validator() {
 fn stored_byte_tampering_cannot_inherit_acceptance() {
     let t = Temp::new();
     let mut s = Store::open(t.db()).unwrap();
-    let (_, v) = prepare(&mut s, "artifact");
+    let (artifact, v) = prepare(&mut s, "artifact");
     let accepted = s.accept(VERSION, &v, &Grant).unwrap();
     let db = rusqlite::Connection::open(t.db()).unwrap();
+    let immutable: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='artifacts_immutable'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     db.execute_batch("DROP TRIGGER artifacts_immutable;UPDATE artifacts SET bytes=x'0001';")
         .unwrap();
+    db.execute_batch(&immutable).unwrap();
+    assert!(s.bytes(&artifact).is_err());
     assert!(s.accepted(&accepted).is_err());
     assert!(s.accept(VERSION, &v, &Grant).is_err());
 }

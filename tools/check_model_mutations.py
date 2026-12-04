@@ -56,7 +56,7 @@ def main() -> None:
         for name in ["Cargo.toml", "Cargo.lock"]:
             if (ROOT / name).exists():
                 shutil.copy2(ROOT / name, work / name)
-        for name in ["src", "tests"]:
+        for name in ["src", "tests", "examples"]:
             shutil.copytree(ROOT / name, work / name)
         baseline = execute(work)
         if baseline.returncode != 0:

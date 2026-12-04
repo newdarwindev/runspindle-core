@@ -96,7 +96,7 @@ for name, case, replacements in mutations:
         tempfile.TemporaryDirectory(prefix="core-receipt-mutation-") as directory,
     ):
         root = pathlib.Path(directory)
-        for item in ("Cargo.toml", "Cargo.lock", "src", "tests"):
+        for item in ("Cargo.toml", "Cargo.lock", "src", "tests", "examples"):
             p = ROOT / item
             q = root / item
             shutil.copytree(p, q) if p.is_dir() else shutil.copyfile(p, q)
