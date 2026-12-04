@@ -257,3 +257,109 @@ fn any_prior_operation_id_reuse_is_rejected_after_terminal_revisions() {
     a.binding.operation_id = "op-3".into();
     assert_eq!(state.admit(a).status, "admitted");
 }
+
+#[test]
+fn damaged_launch_receipt_cannot_confirm_a_recovered_session() {
+    let admission = request("recovery", "delivery");
+    let make_call = |action| PortCall {
+        admission: admission.clone(),
+        action,
+        native_session_id: None,
+    };
+    if let Some(path) = std::env::var_os("CORE_DAMAGED_LAUNCH_FIXTURE") {
+        let ports = Ports {
+            script_directory: Some(path.into()),
+        };
+        for action in [PortAction::Discover, PortAction::Poll, PortAction::Cancel] {
+            let reply = ports.invoke(&make_call(action)).unwrap();
+            assert_eq!(reply.status, PortStatus::Unknown);
+            assert!(reply.native_session_id.is_none());
+        }
+        return;
+    }
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let directory =
+        std::env::temp_dir().join(format!("core-launch-recovery-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let scratch = Scratch(directory);
+    let ports = Ports {
+        script_directory: Some(scratch.0.clone()),
+    };
+    let script = SyntheticScript {
+        admission: admission.clone(),
+        authorized: true,
+        online: true,
+        native_session_id: "fixture-session".into(),
+        launch_lost_reply: true,
+        crash_after_launch: false,
+        terminal: Some(PortStatus::Completed),
+        cancel_acknowledged: true,
+        observe_barrier: false,
+    };
+    std::fs::write(
+        scratch.0.join("script.json"),
+        serde_json::to_vec(&[script]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ports.invoke(&make_call(PortAction::Launch)).unwrap().status,
+        PortStatus::Unknown
+    );
+    let path = scratch
+        .0
+        .join(format!("effect-{}.json", child_id("recovery", 1)));
+    let original = std::fs::read(&path).unwrap();
+    let mut changed: PortReply = serde_json::from_slice(&original).unwrap();
+    changed.status = PortStatus::Denied;
+    for bytes in [
+        serde_json::to_vec(&changed).unwrap(),
+        original[..original.len() / 2].to_vec(),
+    ] {
+        std::fs::write(&path, &bytes).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "damaged_launch_receipt_cannot_confirm_a_recovered_session",
+            ])
+            .env("CORE_DAMAGED_LAUNCH_FIXTURE", &scratch.0)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    std::fs::write(&path, original).unwrap();
+    let recovered = ports.invoke(&make_call(PortAction::Discover)).unwrap();
+    assert_eq!(recovered.status, PortStatus::Completed);
+    assert_eq!(
+        recovered.native_session_id.as_deref(),
+        Some("fixture-session")
+    );
+    let calls = std::fs::read_to_string(scratch.0.join("calls.jsonl")).unwrap();
+    let actions: Vec<_> = calls
+        .lines()
+        .map(|s| serde_json::from_str::<PortCall>(s).unwrap().action)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            PortAction::Launch,
+            PortAction::Discover,
+            PortAction::Poll,
+            PortAction::Cancel,
+            PortAction::Discover,
+            PortAction::Poll,
+            PortAction::Cancel,
+            PortAction::Discover
+        ]
+    );
+}
