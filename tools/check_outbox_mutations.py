@@ -85,99 +85,99 @@ expected_anchors = {
     "authority.verify(&old.request)": 1,
 }
 observed = []
-for name, case, replacements in mutations:
-    mutated = source
-    for old, new in replacements.items():
-        if mutated.count(old) != expected_anchors[old]:
-            raise AssertionError("mutation anchor drift: " + name)
-        mutated = mutated.replace(old, new)
-    with (
-        isolated_target(ROOT, name) as target,
-        tempfile.TemporaryDirectory(prefix="core-receipt-mutation-") as directory,
-    ):
-        root = pathlib.Path(directory)
-        for item in ("Cargo.toml", "Cargo.lock", "src", "tests", "examples"):
-            p = ROOT / item
-            q = root / item
-            shutil.copytree(p, q) if p.is_dir() else shutil.copyfile(p, q)
-        (root / "src/outbox.rs").write_text(mutated)
-        prefix = [
-            "docker",
-            "run",
-            "--rm",
-            "--pull",
-            "never",
-            "--network",
-            "none",
-            "--user",
-            f"{os.getuid()}:{os.getgid()}",
-            "-v",
-            f"{root}:/source:ro",
-            "-v",
-            f"{target}:/work/local/linux-target",
-            "-v",
-            f"{pathlib.Path.home()}/.cargo/registry:/usr/local/cargo/registry:ro",
-            "-v",
-            f"{pathlib.Path.home()}/.cargo/git:/usr/local/cargo/git:ro",
-            "-w",
-            "/source",
-            builder["builder_image_id"],
-        ]
-        subprocess.run(
-            prefix
-            + [
-                "cargo",
-                "clean",
-                "-p",
-                "runspindle-core",
-                "--target-dir",
-                "/work/local/linux-target",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        run = subprocess.run(
-            prefix
-            + [
-                "cargo",
-                "test",
-                "--locked",
-                "--offline",
-                "--features",
-                "delivery-runtime",
-                "--target-dir",
-                "/work/local/linux-target",
-                "--test",
-                "outbox",
-                case,
-                "--",
-                "--exact",
-            ],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=300,
-        )
-        if not (
-            run.returncode
-            and f"test {case} ... FAILED" in run.stdout
-            and "could not compile" not in run.stdout
-            and (
-                name != "reserve-after-whole-store-loss"
-                or "rebuilt store recorded outbox for the old request" in run.stdout
+# Keep one private dependency target; clean the component before every mutant.
+# Each mutated source and behavioral verdict remains independent.
+with isolated_target(ROOT, "outbox-mutations") as target:
+    for name, case, replacements in mutations:
+        mutated = source
+        for old, new in replacements.items():
+            if mutated.count(old) != expected_anchors[old]:
+                raise AssertionError("mutation anchor drift: " + name)
+            mutated = mutated.replace(old, new)
+        with tempfile.TemporaryDirectory(prefix="core-receipt-mutation-") as directory:
+            root = pathlib.Path(directory)
+            for item in ("Cargo.toml", "Cargo.lock", "src", "tests", "examples"):
+                p = ROOT / item
+                q = root / item
+                shutil.copytree(p, q) if p.is_dir() else shutil.copyfile(p, q)
+            (root / "src/outbox.rs").write_text(mutated)
+            prefix = [
+                "docker",
+                "run",
+                "--rm",
+                "--pull",
+                "never",
+                "--network",
+                "none",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "-v",
+                f"{root}:/source:ro",
+                "-v",
+                f"{target}:/work/local/linux-target",
+                "-v",
+                f"{pathlib.Path.home()}/.cargo/registry:/usr/local/cargo/registry:ro",
+                "-v",
+                f"{pathlib.Path.home()}/.cargo/git:/usr/local/cargo/git:ro",
+                "-w",
+                "/source",
+                builder["builder_image_id"],
+            ]
+            subprocess.run(
+                prefix
+                + [
+                    "cargo",
+                    "clean",
+                    "-p",
+                    "runspindle-core",
+                    "--target-dir",
+                    "/work/local/linux-target",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
             )
-            and (
-                name != "claim-delivery-after-failed-settlement-commit"
-                or "a refused WAL commit must not report successful delivery"
-                in run.stdout
+            run = subprocess.run(
+                prefix
+                + [
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "--offline",
+                    "--features",
+                    "delivery-runtime",
+                    "--target-dir",
+                    "/work/local/linux-target",
+                    "--test",
+                    "outbox",
+                    case,
+                    "--",
+                    "--exact",
+                ],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=300,
             )
-        ):
-            raise AssertionError(run.stdout[-5000:])
-        observed.append(
-            {"mutation": name, "test": case, "behavioral_failure_observed": True}
-        )
+            if not (
+                run.returncode
+                and f"test {case} ... FAILED" in run.stdout
+                and "could not compile" not in run.stdout
+                and (
+                    name != "reserve-after-whole-store-loss"
+                    or "rebuilt store recorded outbox for the old request" in run.stdout
+                )
+                and (
+                    name != "claim-delivery-after-failed-settlement-commit"
+                    or "a refused WAL commit must not report successful delivery"
+                    in run.stdout
+                )
+            ):
+                raise AssertionError(run.stdout[-5000:])
+            observed.append(
+                {"mutation": name, "test": case, "behavioral_failure_observed": True}
+            )
 print(
     json.dumps(
         {
