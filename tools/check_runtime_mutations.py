@@ -78,107 +78,107 @@ def main():
         )
     )
     observed = []
-    for name, old, new, test in mutations:
-        with (
-            isolated_target(ROOT, name) as target,
-            scratch(prefix=f"core-mutation-{name}-") as tmp,
-        ):
-            directory = pathlib.Path(tmp)
-            for f in ["Cargo.toml", "Cargo.lock"]:
-                shutil.copyfile(ROOT / f, directory / f)
-            for f in ["src", "tests", "examples"]:
-                shutil.copytree(ROOT / f, directory / f)
-            cli_case = name == "closed_admission_registry_reused"
-            host_case = name == "stale_actor_rebound"
-            source = {
-                "closed_admission_registry_reused": "src/bin/temporal-runtime.rs",
-                "stale_actor_rebound": "src/integration.rs",
-            }.get(name, "src/runtime.rs")
-            if cli_case:
-                test_target = ["--bin", "temporal-runtime"]
-                qualified_test = f"tests::{test}"
-            else:
-                test_target = ["--test", "host_runtime" if host_case else "runtime"]
-                qualified_test = test
-                # Registry-only tests can skip linking the unused CLI.
-                cargo = directory / "Cargo.toml"
-                text = cargo.read_text().replace(
-                    "[features]\n", "[features]\nmutation-no-cli = []\n"
-                )
-                text = text.replace(
-                    'required-features = ["temporal-runtime"]',
-                    'required-features = ["mutation-no-cli"]',
-                )
-                cargo.write_text(text)
-            path = directory / source
-            original = path.read_text()
-            if original.count(old) != 1:
-                raise RuntimeError(f"mutation anchor changed: {name}")
-            path.write_text(original.replace(old, new))
-            command = [
-                "docker",
-                "run",
-                "--rm",
-                "--pull",
-                "never",
-                "--network",
-                "none",
-                "--user",
-                f"{os.getuid()}:{os.getgid()}",
-                "-v",
-                f"{directory}:/source:ro",
-                "-v",
-                f"{target}:/work/local/linux-target",
-                "-v",
-                f"{pathlib.Path.home()}/.cargo/registry:/usr/local/cargo/registry:ro",
-                "-v",
-                f"{pathlib.Path.home()}/.cargo/git:/usr/local/cargo/git:ro",
-                "-w",
-                "/source",
-                builder["builder_image_id"],
-                "cargo",
-                "test",
-                "--locked",
-                "--offline",
-                "--features",
-                "host-runtime" if host_case else "temporal-runtime",
-                "--target-dir",
-                "/work/local/linux-target",
-                *test_target,
-                qualified_test,
-                "--",
-                "--exact",
-            ]
-            prefix = command[: command.index("cargo")]
-            subprocess.run(
-                prefix
-                + [
+    # Reuse dependencies only within this invocation's private target. Each
+    # mutant has fresh source and must clean/rebuild the component as before.
+    with isolated_target(ROOT, "runtime-mutations") as target:
+        for name, old, new, test in mutations:
+            with scratch(prefix=f"core-mutation-{name}-") as tmp:
+                directory = pathlib.Path(tmp)
+                for f in ["Cargo.toml", "Cargo.lock"]:
+                    shutil.copyfile(ROOT / f, directory / f)
+                for f in ["src", "tests", "examples"]:
+                    shutil.copytree(ROOT / f, directory / f)
+                cli_case = name == "closed_admission_registry_reused"
+                host_case = name == "stale_actor_rebound"
+                source = {
+                    "closed_admission_registry_reused": "src/bin/temporal-runtime.rs",
+                    "stale_actor_rebound": "src/integration.rs",
+                }.get(name, "src/runtime.rs")
+                if cli_case:
+                    test_target = ["--bin", "temporal-runtime"]
+                    qualified_test = f"tests::{test}"
+                else:
+                    test_target = ["--test", "host_runtime" if host_case else "runtime"]
+                    qualified_test = test
+                    # Registry-only tests can skip linking the unused CLI.
+                    cargo = directory / "Cargo.toml"
+                    text = cargo.read_text().replace(
+                        "[features]\n", "[features]\nmutation-no-cli = []\n"
+                    )
+                    text = text.replace(
+                        'required-features = ["temporal-runtime"]',
+                        'required-features = ["mutation-no-cli"]',
+                    )
+                    cargo.write_text(text)
+                path = directory / source
+                original = path.read_text()
+                if original.count(old) != 1:
+                    raise RuntimeError(f"mutation anchor changed: {name}")
+                path.write_text(original.replace(old, new))
+                command = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--pull",
+                    "never",
+                    "--network",
+                    "none",
+                    "--user",
+                    f"{os.getuid()}:{os.getgid()}",
+                    "-v",
+                    f"{directory}:/source:ro",
+                    "-v",
+                    f"{target}:/work/local/linux-target",
+                    "-v",
+                    f"{pathlib.Path.home()}/.cargo/registry:/usr/local/cargo/registry:ro",
+                    "-v",
+                    f"{pathlib.Path.home()}/.cargo/git:/usr/local/cargo/git:ro",
+                    "-w",
+                    "/source",
+                    builder["builder_image_id"],
                     "cargo",
-                    "clean",
-                    "-p",
-                    "runspindle-core",
+                    "test",
+                    "--locked",
+                    "--offline",
+                    "--features",
+                    "host-runtime" if host_case else "temporal-runtime",
                     "--target-dir",
                     "/work/local/linux-target",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            result = subprocess.run(
-                command, capture_output=True, text=True, timeout=240
-            )
-            output = result.stdout + result.stderr
-            detected = (
-                result.returncode != 0
-                and f"test {qualified_test} ... FAILED" in output
-                and "could not compile" not in output
-            )
-            if not detected:
-                raise AssertionError(
-                    f"{name} was not behaviorally detected:\n{output[-4000:]}"
+                    *test_target,
+                    qualified_test,
+                    "--",
+                    "--exact",
+                ]
+                prefix = command[: command.index("cargo")]
+                subprocess.run(
+                    prefix
+                    + [
+                        "cargo",
+                        "clean",
+                        "-p",
+                        "runspindle-core",
+                        "--target-dir",
+                        "/work/local/linux-target",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
                 )
-            observed.append({"mutation": name, "test": test, "detected": True})
+                result = subprocess.run(
+                    command, capture_output=True, text=True, timeout=240
+                )
+                output = result.stdout + result.stderr
+                detected = (
+                    result.returncode != 0
+                    and f"test {qualified_test} ... FAILED" in output
+                    and "could not compile" not in output
+                )
+                if not detected:
+                    raise AssertionError(
+                        f"{name} was not behaviorally detected:\n{output[-4000:]}"
+                    )
+                observed.append({"mutation": name, "test": test, "detected": True})
     print(
         json.dumps(
             {"status": "passed", "evidence_class": "component", "mutations": observed}
