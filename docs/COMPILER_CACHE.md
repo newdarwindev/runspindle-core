@@ -16,6 +16,14 @@ read-only dependency files. Each mutation still cleans the component, recompiles
 its altered source and must fail its actual behavioral test, not compilation.
 The existing uncached path remains available; wrong/poisoned caches fail closed.
 
+## Runtime mutation partition
+
+The runtime mutation shard reuses dependencies in a single private target within
+one invocation, mirroring the outbox shard. Each case still stages a distinct
+source copy, cleans the Core package, recompiles it, and checks a fresh behavioral
+verdict. This does not enable the opt-in cross-run cache. Compare `mutation_3`
+on equivalent assigned Strix runs before attributing a speedup.
+
 ## Measurement protocol
 
 Compare identical source, image, feature set, CPU/memory limits and complete
