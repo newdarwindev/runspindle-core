@@ -216,3 +216,19 @@ jobs:
           persist-credentials: false
       - name: Verify exact partition coverage and image binding
         run: python3 tools/partition_validation.py aggregate
+      - name: Summarize verified coverage families
+        if: ${{ success() }}
+        continue-on-error: true
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Core validation: what was verified
+
+          | Coverage family | Evidence verified by the required gate |
+          | --- | --- |
+          | Model and authority | Request and authority regression checks |
+          | Artifact integrity | Artifact receipts and all configured authenticated-artifact shards, joined for this exact commit |
+          | Session lifecycle | Runtime recovery and reconciliation checks |
+          | Outbox delivery | Delivery and independent readback checks |
+
+          The authenticated-artifact shards are separate runner jobs in one evidence family. This summary is not a merge check.
+          SUMMARY
