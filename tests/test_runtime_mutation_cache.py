@@ -9,13 +9,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, Iterator
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class RuntimeMutationCacheTest(unittest.TestCase):
-    def test_dependency_target_is_private_and_each_case_rebuilds(self):
+    def test_dependency_target_is_private_and_each_case_rebuilds(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "runtime_mutation_cache_test", ROOT / "tools/check_runtime_mutations.py"
         )
@@ -38,18 +39,22 @@ class RuntimeMutationCacheTest(unittest.TestCase):
             target = Path(parent) / "private-target"
 
             @contextlib.contextmanager
-            def isolated(root, name):
+            def isolated(root: Path, name: str) -> Iterator[Path]:
                 self.assertEqual(root, ROOT)
                 self.assertEqual(name, "runtime-mutations")
                 seeds.append(name)
                 yield target
 
-            def cargo(command, **kwargs):
+            def cargo(
+                command: list[str], **kwargs: Any
+            ) -> subprocess.CompletedProcess[str]:
                 mounts_for_command = [
                     command[i + 1] for i, arg in enumerate(command) if arg == "-v"
                 ]
                 self.assertIn(f"{target}:/work/local/linux-target", mounts_for_command)
-                source = next(m for m in mounts_for_command if m.endswith(":/source:ro"))
+                source = next(
+                    m for m in mounts_for_command if m.endswith(":/source:ro")
+                )
                 self.assertTrue(Path(source.removesuffix(":/source:ro")).is_dir())
                 self.assertIn("--network", command)
                 self.assertEqual(command[command.index("--network") + 1], "none")
