@@ -68,6 +68,8 @@ def run(
     }
     with tempfile.TemporaryDirectory(prefix="delivery-lane-") as tmp:
         directory = pathlib.Path(tmp)
+        # The runtime container drops DAC override; make the bind mount traversable.
+        directory.chmod(0o755)
         mounts = [{"source": str(directory), "target": "/effects", "read_only": False}]
 
         def write(name: str, value: Any) -> None:
