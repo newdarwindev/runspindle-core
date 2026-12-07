@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
@@ -334,11 +335,41 @@ def aggregate(
     }
 
 
+def timing_record(
+    name: str,
+    configured_ids: list[str],
+    checks: list[dict[str, Any]],
+    binding_ns: int,
+    body_ns: int,
+) -> dict[str, Any]:
+    """Project bounded timings, never check output or mutable receipt fields."""
+    by_id = {entry["id"]: entry for entry in checks}
+    rows = []
+    for check_id in configured_ids:
+        entry = by_id.get(check_id, {})
+        seconds = entry.get("wall_seconds")
+        measured_ms = (
+            round(seconds * 1000)
+            if (type(seconds) is int or type(seconds) is float) and 0 <= seconds <= 7200
+            else None
+        )
+        rows.append({"id": check_id, "elapsed_ms": measured_ms})
+    return {
+        "event": "partition_timing",
+        "schema_version": 1,
+        "partition": name,
+        "binding_ms": binding_ns // 1_000_000,
+        "body_ms": body_ns // 1_000_000,
+        "configured_checks": rows,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=(*PARTITIONS, "aggregate"))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    binding_start = time.monotonic_ns()
     with diagnostic_stage(Stage.MANIFEST):
         manifest, inventory, manifest_sha, hygiene_sha = manifests()
     instance = guest_identity(manifest["image"])
@@ -377,6 +408,7 @@ def main() -> int:
                 )
             )
         return 0
+    body_start = time.monotonic_ns()
     with diagnostic_stage(Stage.CHECK_EXECUTION):
         value = receipt(
             args.action,
@@ -388,6 +420,7 @@ def main() -> int:
             head_sha,
             run_id,
         )
+    body_end = time.monotonic_ns()
     with diagnostic_stage(Stage.RECEIPT_OUTPUT):
         encoded = base64.b64encode(
             json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -397,6 +430,19 @@ def main() -> int:
                 stream.write("receipt=" + encoded + "\n")
         else:
             print(json.dumps(value, sort_keys=True))
+    if args.output:
+        timing = timing_record(
+            args.action,
+            manifest["partitions"][args.action],
+            value["checks"],
+            body_start - binding_start,
+            body_end - body_start,
+        )
+        try:
+            print(json.dumps(timing, sort_keys=True), file=sys.stderr, flush=True)
+        except OSError:
+            # Loss of optional timing output does not change required checks.
+            pass
     if value["status"] != "passed":
         for line in hygiene.failure_summary({"checks": value["checks"]}):
             print(line, flush=True)
