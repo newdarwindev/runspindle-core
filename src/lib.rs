@@ -51,6 +51,9 @@ pub mod authenticated;
 #[cfg(feature = "authenticated-artifacts")]
 pub mod authenticated_artifacts;
 
+#[cfg(feature = "candidate-approval")]
+pub mod candidate_approval;
+
 #[cfg(feature = "verified-authority")]
 pub mod scoped_authenticated;
 #[cfg(feature = "verified-authority")]

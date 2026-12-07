@@ -1,7 +1,9 @@
 # Exact candidate approval v1
 
-Status: proposed Core contract for issue #157. This document does not claim
-implementation, runtime activation, serving, or qualification.
+Status: opt-in bounded Core component candidate for issue #157. The Rust module
+implements signed approval, evidence re-read, generation fencing and immutable
+retention. This does not claim an authoritative production issuer, runtime
+activation, serving integration, or joint qualification.
 
 ## Purpose
 

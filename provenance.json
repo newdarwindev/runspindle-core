@@ -108,5 +108,12 @@
     "dependencies": "existing pinned rusqlite/serde; no new packages or service",
     "legacy_source_import": "none; legacy Browser storage untouched",
     "contract": "docs/BROWSER_CONTROL_OWNER.md"
+  },
+  "candidate_approval_source": {
+    "classification": "original opt-in signed approval verifier, bounded SQLite retention and synthetic test fixtures",
+    "dependencies": "existing pinned ring, rusqlite, serde and sha2; no new packages or service",
+    "legacy_source_import": "none",
+    "mapping": "specs/candidate-approval-v1.md",
+    "runtime_qualification": "component_tests_only"
   }
 }

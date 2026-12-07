@@ -152,5 +152,16 @@
       "operational schema migration",
       "Actions CI"
     ]
+  },
+  "candidate_approval": {
+    "feature": "candidate-approval",
+    "contract": "runspindle.candidate-approval.v1",
+    "implementation": "opt_in_signed_candidate_receipt_and_immutable_generation_store",
+    "evidence": "docs/CANDIDATE_APPROVAL.md",
+    "component_tests": "passed_synthetic_three_tests",
+    "production_trust_source": "not_implemented",
+    "serving_activation": "not_implemented",
+    "core_refinery_joint_qualification": "not_run",
+    "issue_157": "open_partial_component_candidate"
   }
 }

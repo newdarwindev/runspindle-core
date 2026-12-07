@@ -1,0 +1,368 @@
+#![cfg(feature = "candidate-approval")]
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use runspindle_core::{
+    candidate_approval::{
+        ApprovalRequest, ApprovalStore, Approver, BudgetReceipt, CostReceipt, EvaluationReceipt,
+        SafetyReceipt, TrustSource, VERSION,
+    },
+    durable::{self, ArtifactRef, Store},
+    runtime::Binding,
+};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static ID: AtomicU64 = AtomicU64::new(0);
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "core-candidate-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap()
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn binding() -> Binding {
+    Binding {
+        task_id: "task".into(),
+        revision: 1,
+        operation_id: "op".into(),
+        policy_revision: "policy".into(),
+        host_id: "host".into(),
+        workspace_id: "workspace".into(),
+        lease_epoch: 1,
+    }
+}
+#[derive(Clone)]
+struct Trust {
+    revoked: bool,
+    role: String,
+    epoch: u64,
+    candidate_sha256: String,
+    policy_revision: String,
+    generation: u64,
+}
+impl Trust {
+    fn for_request(request: &ApprovalRequest) -> Self {
+        Self {
+            revoked: false,
+            role: "candidate_approver".into(),
+            epoch: 4,
+            candidate_sha256: request.candidate.sha256.clone(),
+            policy_revision: request.policy_revision.clone(),
+            generation: request.generation,
+        }
+    }
+}
+impl TrustSource for Trust {
+    fn resolve(
+        &self,
+        issuer: &str,
+        key_id: &str,
+        namespace: &str,
+        candidate_sha256: &str,
+        policy_revision: &str,
+        generation: u64,
+    ) -> anyhow::Result<Approver> {
+        anyhow::ensure!(
+            issuer == "review-team" && key_id == "key-1" && namespace == "local",
+            "unknown approver"
+        );
+        anyhow::ensure!(
+            candidate_sha256 == self.candidate_sha256
+                && policy_revision == self.policy_revision
+                && generation == self.generation,
+            "approval scope denied"
+        );
+        Ok(Approver {
+            issuer: issuer.into(),
+            key_id: key_id.into(),
+            namespace: namespace.into(),
+            candidate_sha256: self.candidate_sha256.clone(),
+            policy_revision: self.policy_revision.clone(),
+            generation: self.generation,
+            role: self.role.clone(),
+            trust_epoch: self.epoch,
+            public_key: key().public_key().as_ref().to_vec(),
+            not_before_ms: 1,
+            expires_at_ms: 20_000,
+            revoked: self.revoked,
+        })
+    }
+}
+fn put(store: &mut Store, id: &str, bytes: &[u8]) -> ArtifactRef {
+    store
+        .put(durable::VERSION, binding(), id.into(), 1, bytes)
+        .unwrap()
+}
+fn json<T: serde::Serialize>(v: &T) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap()
+}
+fn request(store: &mut Store) -> ApprovalRequest {
+    let candidate = put(store, "candidate", b"candidate bytes");
+    let baseline = put(store, "baseline", b"baseline bytes");
+    let dataset_manifest = put(store, "dataset", b"locked dataset");
+    let heldout_split = put(store, "split", b"locked heldout split");
+    let evaluation = put(
+        store,
+        "evaluation",
+        &json(&EvaluationReceipt {
+            version: VERSION.into(),
+            candidate_sha256: candidate.sha256.clone(),
+            baseline_sha256: baseline.sha256.clone(),
+            dataset_manifest_sha256: dataset_manifest.sha256.clone(),
+            heldout_split_sha256: heldout_split.sha256.clone(),
+            policy_revision: "policy".into(),
+            heldout_passed: true,
+            heldout_cases: 2,
+        }),
+    );
+    let safety = put(
+        store,
+        "safety",
+        &json(&SafetyReceipt {
+            version: VERSION.into(),
+            evaluation_sha256: evaluation.sha256.clone(),
+            policy_revision: "policy".into(),
+            passed: true,
+        }),
+    );
+    let cost = put(
+        store,
+        "cost",
+        &json(&CostReceipt {
+            version: VERSION.into(),
+            evaluation_sha256: evaluation.sha256.clone(),
+            spend_microusd: 10,
+            provider_calls: 2,
+        }),
+    );
+    let budget = put(
+        store,
+        "budget",
+        &json(&BudgetReceipt {
+            version: VERSION.into(),
+            max_spend_microusd: 20,
+            max_provider_calls: 4,
+        }),
+    );
+    ApprovalRequest {
+        version: VERSION.into(),
+        namespace: "local".into(),
+        generation: 0,
+        request_id: "approval-1".into(),
+        approver_issuer: "review-team".into(),
+        approver_key_id: "key-1".into(),
+        candidate,
+        baseline,
+        dataset_manifest,
+        heldout_split,
+        evaluation,
+        safety,
+        cost,
+        budget,
+        predecessor: None,
+        policy_revision: "policy".into(),
+        not_before_ms: 100,
+        expires_at_ms: 10_000,
+    }
+}
+fn signed(req: &ApprovalRequest) -> String {
+    hex(key().sign(&req.signing_bytes().unwrap()).as_ref())
+}
+
+#[test]
+fn exact_approval_is_durable_idempotent_and_generation_bound() {
+    let temp = Temp::new();
+    let mut artifacts = Store::open(temp.file("artifacts.sqlite")).unwrap();
+    let req = request(&mut artifacts);
+    let signature = signed(&req);
+    let trust = Trust::for_request(&req);
+    let mut approvals = ApprovalStore::open(temp.file("approvals.sqlite")).unwrap();
+    let first = approvals
+        .approve(&artifacts, &req, &signature, &trust, 1000)
+        .unwrap();
+    assert_eq!(
+        approvals
+            .approve(&artifacts, &req, &signature, &trust, 1000)
+            .unwrap(),
+        first
+    );
+    drop(approvals);
+    let mut approvals = ApprovalStore::open(temp.file("approvals.sqlite")).unwrap();
+    assert_eq!(
+        approvals
+            .approve(&artifacts, &req, &signature, &trust, 1000)
+            .unwrap(),
+        first
+    );
+    let mut next = request(&mut artifacts);
+    next.generation = 1;
+    next.request_id = "approval-2".into();
+    next.predecessor = Some(req.candidate.clone());
+    let mut wrong_predecessor = next.clone();
+    wrong_predecessor.request_id = "approval-wrong-predecessor".into();
+    wrong_predecessor.predecessor = Some(req.baseline.clone());
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &wrong_predecessor,
+            &signed(&wrong_predecessor),
+            &Trust::for_request(&wrong_predecessor),
+            1000,
+        )
+        .is_err());
+    let next_sig = signed(&next);
+    approvals
+        .approve(
+            &artifacts,
+            &next,
+            &next_sig,
+            &Trust::for_request(&next),
+            1000,
+        )
+        .unwrap();
+    assert!(approvals
+        .approve(&artifacts, &req, &signature, &trust, 1000)
+        .is_ok());
+}
+
+#[test]
+fn forged_revoked_wrong_role_expired_and_changed_requests_fail() {
+    let temp = Temp::new();
+    let mut artifacts = Store::open(temp.file("artifacts.sqlite")).unwrap();
+    let req = request(&mut artifacts);
+    let signature = signed(&req);
+    let mut approvals = ApprovalStore::open(temp.file("approvals.sqlite")).unwrap();
+    let good = Trust::for_request(&req);
+    assert!(approvals
+        .approve(&artifacts, &req, &"0".repeat(128), &good, 1000)
+        .is_err());
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &req,
+            &signature,
+            &Trust {
+                role: "viewer".into(),
+                ..good.clone()
+            },
+            1000
+        )
+        .is_err());
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &req,
+            &signature,
+            &Trust {
+                revoked: true,
+                role: "candidate_approver".into(),
+                epoch: 4,
+                ..good.clone()
+            },
+            1000
+        )
+        .is_err());
+    assert!(approvals
+        .approve(&artifacts, &req, &signature, &good, 10_000)
+        .is_err());
+    let mut changed = req.clone();
+    changed.policy_revision = "other".into();
+    let changed_signature = signed(&changed);
+    assert!(approvals
+        .approve(&artifacts, &changed, &changed_signature, &good, 1000)
+        .is_err());
+    assert!(approvals
+        .approve(&artifacts, &req, &signature, &good, 1000)
+        .is_ok());
+}
+
+#[test]
+fn failed_safety_over_budget_and_changed_evaluation_do_not_retain_approval() {
+    for failure in ["safety", "budget", "evaluation"] {
+        let temp = Temp::new();
+        let mut artifacts = Store::open(temp.file("artifacts.sqlite")).unwrap();
+        let mut req = request(&mut artifacts);
+        let bytes = match failure {
+            "safety" => json(&SafetyReceipt {
+                version: VERSION.into(),
+                evaluation_sha256: req.evaluation.sha256.clone(),
+                policy_revision: "policy".into(),
+                passed: false,
+            }),
+            "budget" => json(&BudgetReceipt {
+                version: VERSION.into(),
+                max_spend_microusd: 1,
+                max_provider_calls: 1,
+            }),
+            _ => json(&EvaluationReceipt {
+                version: VERSION.into(),
+                candidate_sha256: req.candidate.sha256.clone(),
+                baseline_sha256: req.baseline.sha256.clone(),
+                dataset_manifest_sha256: req.dataset_manifest.sha256.clone(),
+                heldout_split_sha256: req.heldout_split.sha256.clone(),
+                policy_revision: "policy".into(),
+                heldout_passed: false,
+                heldout_cases: 2,
+            }),
+        };
+        let ref_ = put(&mut artifacts, &format!("bad-{failure}"), &bytes);
+        match failure {
+            "safety" => req.safety = ref_,
+            "budget" => req.budget = ref_,
+            _ => req.evaluation = ref_,
+        }
+        // Rebuild dependent receipts when the evaluation reference changes so
+        // this case specifically reaches the held-out negative check.
+        if failure == "evaluation" {
+            req.safety = put(
+                &mut artifacts,
+                "bad-evaluation-safety",
+                &json(&SafetyReceipt {
+                    version: VERSION.into(),
+                    evaluation_sha256: req.evaluation.sha256.clone(),
+                    policy_revision: "policy".into(),
+                    passed: true,
+                }),
+            );
+            req.cost = put(
+                &mut artifacts,
+                "bad-evaluation-cost",
+                &json(&CostReceipt {
+                    version: VERSION.into(),
+                    evaluation_sha256: req.evaluation.sha256.clone(),
+                    spend_microusd: 10,
+                    provider_calls: 2,
+                }),
+            );
+        }
+        let signature = signed(&req);
+        let trust = Trust::for_request(&req);
+        let mut approvals = ApprovalStore::open(temp.file("approvals.sqlite")).unwrap();
+        assert!(
+            approvals
+                .approve(&artifacts, &req, &signature, &trust, 1000)
+                .is_err(),
+            "{failure}"
+        );
+    }
+}

@@ -1,0 +1,40 @@
+# Core candidate approval component
+
+The opt-in `candidate-approval` Cargo feature exposes
+`candidate_approval::ApprovalStore`. It uses the existing pinned Ed25519,
+SQLite, Serde and SHA-256 dependencies. The default build does not activate the
+feature, install a trust source, or affect the existing artifact acceptance
+path.
+
+`ApprovalRequest::signing_bytes` creates a domain-separated canonical message
+that binds the serving namespace and expected generation; candidate, baseline,
+dataset, held-out split, evaluation, safety, cost and budget artifact
+references; exact predecessor artifact reference; policy; request id; signer key identity; and
+validity interval. `ApprovalStore::approve` resolves the signer on every call,
+requires the current candidate-approver role and exact namespace/candidate/
+policy/generation grant, verifies Ed25519, and reads every referenced immutable
+artifact from Core's existing artifact store. Typed evidence rejects unknown or
+duplicate fields. Evaluation, safety, measured spend and call counts must pass
+the held-out and request-bound budget checks.
+
+The independent approval database retains canonical request bytes, signature,
+signer, trust epoch and receipt digest behind immutable rows. An immediate
+transaction enforces one approval per namespace/generation, exact replay
+idempotence, predecessor continuity and bounded history. It records an approval
+head only; it does not load or activate a candidate, observe serving state,
+authorize output, call a model provider, or implement rollback itself.
+
+## Checks and remaining scope
+
+`CARGO_TARGET_DIR=/srv/builds/cargo cargo test --features candidate-approval
+--test candidate_approval` passes three synthetic tests covering exact replay
+after reopen and generation advance; forged, expired, revoked and wrong-role
+approvals; and failed safety, held-out and budget evidence. `cargo fmt --all
+-- --check`, `git diff --check` and `python3 tools/check_scaffold.py` pass.
+
+The component currently has an injected `TrustSource` trait and synthetic keys
+only. There is no production trust database or key lifecycle, signed runtime
+wire adapter, concurrency stress test, independent Core-only receipt, or
+Core/Refinery joint serving run. No production serving or live model
+qualification is claimed. Root issue #157 remains open until those lanes and
+the exact predecessor/loaded-digest recovery are qualified.
