@@ -72,6 +72,22 @@
     "version": "runspindle.envelope.v1"
   },
   "runtime_test_evidence": "docs/runtime-tests.json",
+  "runtime_test_evidence_freshness": {
+    "current_checkout_revision": "8fd353625fb7724ae0aadd4b6ff16a36b4b3c898",
+    "current_replay": "not_run",
+    "evidence": "docs/runtime-tests.json",
+    "historical_observed_at": "2026-11-13T19:44:45.466620+00:00",
+    "historical_source_revision": "37e0594269e52446d66b565adbbad0663394aa9d",
+    "mismatched_source_files": [
+      "Cargo.lock",
+      "Cargo.toml",
+      "src/bin/temporal-runtime.rs",
+      "src/lib.rs",
+      "src/runtime.rs",
+      "temporal/toolchain.json"
+    ],
+    "source_hashes_match_current_checkout": false
+  },
   "selected_source_migration": "partial",
   "shared_fixture_consumer": {
     "evidence": "docs/shared-fixture-tests.json",
