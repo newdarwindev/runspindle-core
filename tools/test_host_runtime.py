@@ -121,6 +121,14 @@ def run(
             p.write_text(json.dumps(script))
             p.replace(directory / "native-script.json")
 
+        def share_sqlite_sidecars(path: pathlib.Path) -> None:
+            # Host-side WAL readers otherwise leave 0644 sidecars that the
+            # capability-restricted runtime container cannot update.
+            for suffix in ("-wal", "-shm"):
+                sidecar = pathlib.Path(str(path) + suffix)
+                if sidecar.exists():
+                    sidecar.chmod(0o666)
+
         def ledger() -> list[str]:
             p = directory / "native-peer.sqlite"
             if not p.exists():
@@ -129,9 +137,11 @@ def run(
                 sqlite3.connect("file:" + str(p) + "?mode=rw", uri=True)
             ) as db:
                 db.execute("PRAGMA query_only=ON")
-                return [
+                actions = [
                     x[0] for x in db.execute("SELECT action FROM calls ORDER BY id")
                 ]
+            share_sqlite_sidecars(p)
+            return actions
 
         write()
         with module.Lane(platform_prepared) as lane:
