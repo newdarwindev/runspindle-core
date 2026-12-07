@@ -43,6 +43,15 @@ def run(
     exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
     fixture = f"synthetic delivered artifact {seed}".encode() + b"\x00\xff"
     expected = hashlib.sha256(fixture).hexdigest()
+
+    def share_sqlite_sidecars(path: pathlib.Path) -> None:
+        # Host-side WAL readers otherwise leave 0644 sidecars that the
+        # capability-restricted runtime container cannot update.
+        for suffix in ("-wal", "-shm"):
+            sidecar = pathlib.Path(str(path) + suffix)
+            if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
+                sidecar.chmod(0o666)
+
     a = admission(seed)
     binding = {
         k: a[k]
@@ -111,10 +120,7 @@ def run(
                 ) as db:
                     db.execute("PRAGMA query_only=ON")
                     rows = db.execute(sql).fetchall()
-                for suffix in ("-wal", "-shm"):
-                    sidecar = pathlib.Path(str(path) + suffix)
-                    if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
-                        sidecar.chmod(0o666)
+                share_sqlite_sidecars(path)
                 return rows
 
             artifact("stage", 96)
@@ -209,10 +215,7 @@ def run(
                             "SELECT action,request FROM calls ORDER BY id"
                         )
                     ]
-                for suffix in ("-wal", "-shm"):
-                    sidecar = pathlib.Path(str(path) + suffix)
-                    if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
-                        sidecar.chmod(0o666)
+                share_sqlite_sidecars(path)
                 return calls
 
             w = worker()
@@ -261,6 +264,7 @@ def run(
                         db.execute("SELECT count(*) FROM receipts").fetchone()[0] == 0,
                         "fabricated before-send receipt",
                     )
+                share_sqlite_sidecars(directory / "destination.sqlite")
                 result = {
                     "boundary": "reservation_before_send",
                     "state": "unknown",
@@ -284,6 +288,7 @@ def run(
                     receipts = db.execute(
                         "SELECT receipt,bytes FROM receipts"
                     ).fetchall()
+                share_sqlite_sidecars(directory / "destination.sqlite")
                 require(
                     len(receipts) == 1
                     and json.loads(receipts[0][0]) == final["receipt"]
