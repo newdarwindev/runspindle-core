@@ -104,13 +104,17 @@ def run(
                 return json.loads(logs) if logs.strip() else None
 
             def db_rows(sql: str) -> list[Any]:
+                path = directory / "core.sqlite"
                 with closing(
-                    sqlite3.connect(
-                        "file:" + str(directory / "core.sqlite") + "?mode=rw", uri=True
-                    )
+                    sqlite3.connect("file:" + str(path) + "?mode=rw", uri=True)
                 ) as db:
                     db.execute("PRAGMA query_only=ON")
-                    return db.execute(sql).fetchall()
+                    rows = db.execute(sql).fetchall()
+                for suffix in ("-wal", "-shm"):
+                    sidecar = pathlib.Path(str(path) + suffix)
+                    if sidecar.exists():
+                        sidecar.chmod(0o666)
+                return rows
 
             artifact("stage", 96)
             rows = db_rows("SELECT reference,bytes FROM artifacts")
@@ -198,12 +202,17 @@ def run(
                     sqlite3.connect("file:" + str(path) + "?mode=rw", uri=True)
                 ) as db:
                     db.execute("PRAGMA query_only=ON")
-                    return [
+                    calls = [
                         (action, json.loads(r))
                         for action, r in db.execute(
                             "SELECT action,request FROM calls ORDER BY id"
                         )
                     ]
+                for suffix in ("-wal", "-shm"):
+                    sidecar = pathlib.Path(str(path) + suffix)
+                    if sidecar.exists():
+                        sidecar.chmod(0o666)
+                return calls
 
             w = worker()
             workflow = f"delivery-{seed}"
