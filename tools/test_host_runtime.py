@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -126,7 +127,7 @@ def run(
             # capability-restricted runtime container cannot update.
             for suffix in ("-wal", "-shm"):
                 sidecar = pathlib.Path(str(path) + suffix)
-                if sidecar.exists():
+                if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
                     sidecar.chmod(0o666)
 
         def ledger() -> list[str]:
