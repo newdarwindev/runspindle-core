@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -112,7 +113,7 @@ def run(
                     rows = db.execute(sql).fetchall()
                 for suffix in ("-wal", "-shm"):
                     sidecar = pathlib.Path(str(path) + suffix)
-                    if sidecar.exists():
+                    if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
                         sidecar.chmod(0o666)
                 return rows
 
@@ -210,7 +211,7 @@ def run(
                     ]
                 for suffix in ("-wal", "-shm"):
                     sidecar = pathlib.Path(str(path) + suffix)
-                    if sidecar.exists():
+                    if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
                         sidecar.chmod(0o666)
                 return calls
 
