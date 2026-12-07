@@ -22,6 +22,15 @@ Prepare dependencies explicitly (network acquisition is allowed only here):
 python3 tools/prepare_temporal_runtime.py --acquire
 ```
 
+When `/srv/builds` is mounted, set `RUNSPINDLE_CARGO_HOME`,
+`RUNSPINDLE_PREPARED_CARGO_TARGET_DIR`, and `RUNSPINDLE_BUILDS_UUID` to paths on
+that volume and its filesystem UUID. The preparer refuses to run with default
+paths on a host with `/srv/builds` mounted, validates the mount before creating
+output, uses that Cargo home for both host acquisition and the isolated builder's
+read-only registry mounts, and mounts the container target at `/cargo-target`.
+`--acquire` fetches the locked crate set before offline metadata inspection;
+without it, missing cached crates fail without network access.
+
 The reviewed exact builder is a local prepared artifact, not a published image.
 If absent, the pinned recipe can acquire a candidate, but any different image ID
 blocks qualification and requires a separately reviewed toolchain pin. It never
@@ -75,3 +84,16 @@ copies solely for registry-component tests; it must observe assertion failures,
 not compilation failures. It cannot mutate the real workspace. GitHub CI and
 live acceptance remain unverified/not-run; optional absent CI does not establish
 runner capacity, deployment or full system acceptance.
+
+## Current x64 prepared runtime candidate
+
+On 2026-12-07, the current Core source pin was built with the verified x64
+builder archive. The generated image ID is
+`sha256:fc9238c2f363bf70fb0c17707393ed17f9d1b7575d96ca54b7485d1154f7d4cf`;
+source and executable hashes match the recorded values. Independent
+`runtime_artifact.validate` extracted the actual image executable and verified
+its hash, labels, source inventory, and image identity. The
+[preparation receipt](runtime-preparation-run-20261207.json) records the exact
+pins. Cargo output, caches, and verification scratch were kept on the UUID-mounted
+`/srv/builds` volume. This prepares the dependency artifact only; H02/H07
+composition runs remain not run.

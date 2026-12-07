@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -35,6 +36,47 @@ def source_hashes() -> dict[str, str]:
     paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "temporal/toolchain.json"]
     paths += sorted((ROOT / "src").rglob("*.rs"))
     return {str(p.relative_to(ROOT)): sha(p) for p in paths}
+
+
+def cargo_paths() -> tuple[pathlib.Path, pathlib.Path]:
+    cargo_home_value = os.environ.get("RUNSPINDLE_CARGO_HOME")
+    target_value = os.environ.get("RUNSPINDLE_PREPARED_CARGO_TARGET_DIR")
+    uuid_value = os.environ.get("RUNSPINDLE_BUILDS_UUID")
+    cargo_home = pathlib.Path(
+        cargo_home_value or pathlib.Path.home() / ".cargo"
+    ).resolve()
+    target = pathlib.Path(
+        target_value or ROOT / "local/linux-target"
+    ).resolve()
+    if not any((cargo_home_value, target_value, uuid_value)):
+        if pathlib.Path("/srv/builds").is_mount():
+            raise RuntimeError(
+                "mounted /srv/builds requires explicit Cargo storage overrides"
+            )
+        return cargo_home, target
+    if not all((cargo_home_value, target_value, uuid_value)):
+        raise RuntimeError(
+            "storage overrides require Cargo home, target directory, and builds UUID"
+        )
+    mount = pathlib.Path("/srv/builds").resolve(strict=True)
+    actual_uuid = subprocess.check_output(
+        ["findmnt", "-rn", "-M", str(mount), "-o", "UUID"], text=True
+    ).strip()
+    if actual_uuid != uuid_value:
+        raise RuntimeError("the approved Cargo builds volume is not mounted")
+    if (
+        not cargo_home.is_relative_to(mount)
+        or not target.is_relative_to(mount)
+    ):
+        raise RuntimeError("Cargo home and target must reside on /srv/builds")
+    cargo_home.mkdir(parents=True, exist_ok=True)
+    target.mkdir(parents=True, exist_ok=True)
+    if (
+        cargo_home.stat().st_dev != mount.stat().st_dev
+        or target.stat().st_dev != mount.stat().st_dev
+    ):
+        raise RuntimeError("Cargo paths are not on the mounted builds volume")
+    return cargo_home, target
 
 
 def verify_git_dependency(base: pathlib.Path, source: str) -> None:
@@ -68,6 +110,8 @@ def prepare(
 ) -> dict[str, Any]:
     directory = pathlib.Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
+    cargo_home, target = cargo_paths()
+    os.environ["CARGO_HOME"] = str(cargo_home)
     pins = json.loads((ROOT / "temporal/toolchain.json").read_text())
     architecture, selected = select(pins, require_image=False)
     deps = json.loads((ROOT / "docs/runtime-dependencies.json").read_text())
@@ -76,6 +120,8 @@ def prepare(
         or len(deps["dependencies"]) < 200
     ):
         raise RuntimeError("dependency lock/license inventory not qualified")
+    if acquire:
+        run(["cargo", "fetch", "--locked"], cwd=ROOT)
     metadata = json.loads(
         subprocess.check_output(
             [
@@ -125,7 +171,6 @@ def prepare(
     if acquire:
         # The acquisition phase alone can use the network.
         run(["docker", "pull", pins["rust_image"]])
-        run(["cargo", "fetch", "--locked"], cwd=ROOT)
         archive = directory / "sdk-rust-1.2.0.tar.gz"
         if not archive.exists():
             run(
@@ -232,9 +277,12 @@ def prepare(
     if sha(archive) != pins["sdk"]["archive_sha256"]:
         raise RuntimeError("SDK source archive mismatch")
     # The prepared builder is always invoked by immutable image ID and without egress.
-    target = ROOT / "local/linux-target"
     target.mkdir(parents=True, exist_ok=True)
-    registry = pathlib.Path.home() / ".cargo/registry"
+    (ROOT / "local/linux-target").mkdir(parents=True, exist_ok=True)
+    registry = cargo_home / "registry"
+    cargo_git = cargo_home / "git"
+    registry.mkdir(parents=True, exist_ok=True)
+    cargo_git.mkdir(parents=True, exist_ok=True)
     before_sources = source_hashes()
     run(
         [
@@ -252,7 +300,7 @@ def prepare(
             "-v",
             f"{registry}:/usr/local/cargo/registry:ro",
             "-v",
-            f"{pathlib.Path.home()}/.cargo/git:/usr/local/cargo/git:ro",
+            f"{cargo_git}:/usr/local/cargo/git:ro",
             "-w",
             "/work",
             builder,
@@ -310,7 +358,19 @@ def prepare(
     ).hexdigest()
     labels = f"LABEL org.runspindle.source_sha256={fingerprint} org.runspindle.binary_sha256={sha(binary)} org.runspindle.cargo_lock_sha256={sha(ROOT / 'Cargo.lock')}\n"
     dockerfile = directory / "Dockerfile"
-    runtime_base = builder if architecture == "linux/x86_64" else pins["rust_image"]
+    runtime_base = pins["rust_image"]
+    if architecture == "linux/x86_64":
+        builder_digest = builder.removeprefix("sha256:")
+        runtime_base = f"runspindle-core-builder:prepared-{builder_digest[:16]}"
+        # BuildKit treats a bare sha256: value as a registry repository. Give it
+        # a local alias, then verify that alias still resolves to the pinned ID.
+        run(["docker", "image", "tag", builder, runtime_base])
+        tagged_builder = subprocess.check_output(
+            ["docker", "image", "inspect", runtime_base, "--format", "{{.Id}}"],
+            text=True,
+        ).strip()
+        if tagged_builder != builder:
+            raise RuntimeError("local builder tag does not resolve to the pinned image")
     dockerfile.write_text(
         f'FROM {runtime_base}\n{labels}COPY temporal-runtime /usr/local/bin/temporal-runtime\nCOPY notices /third-party-notices\nCOPY runtime-dependencies.json /third-party-notices/inventory.json\nENTRYPOINT ["/usr/local/bin/temporal-runtime"]\n'
     )

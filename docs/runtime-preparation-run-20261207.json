@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "observed_at": "2026-12-07T20:49:37Z",
+  "evidence_class": "prepared_dependency_artifacts",
+  "source_commit": "18b5d65392b176e1ab6c4b65ac27e941f530956c",
+  "features": "verified-authority",
+  "builder_image_id": "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb",
+  "builder_archive_sha256": "9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c",
+  "builder_archive_bytes": 621462027,
+  "runtime_image_id": "sha256:fc9238c2f363bf70fb0c17707393ed17f9d1b7575d96ca54b7485d1154f7d4cf",
+  "source_sha256": "0cabdad487c72b4d21323a06ca9678d7eea70369d51f78fc6da285c1677cfc9f",
+  "binary_sha256": "9b1b92e970f20727ea884f8872dd03874ae9bc209434c0d5ee6b4bf835ca7420",
+  "cargo_lock_sha256": "1b7cd1ba74866f0348cf0560b8253dcb7afd9b8ba88fa2a92370e9bc5596bd5b",
+  "dependency_inventory_sha256": "a6dc6bcee726d6e97539923327dc8fc0c394a90aac191eb178ad08c3c1b8bc35",
+  "independent_artifact_validation": "passed",
+  "actual_executable_extraction": "sha256 matched; inspection container removed and absence verified",
+  "cargo_target_and_caches": "/srv/builds",
+  "network_scope": "explicitly acquired pinned dependencies and builder inputs; cargo build and image build ran without network",
+  "runtime_service_started": false,
+  "h02_integration": "not_run",
+  "h07_integration": "not_run"
+}

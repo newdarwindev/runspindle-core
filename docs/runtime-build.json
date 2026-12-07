@@ -2,7 +2,7 @@
   "schema_version": 1,
   "features": "verified-authority",
   "evidence_class": "prepared_dependency_artifacts",
-  "image_id": "sha256:d4fb199e01ac69e53900ebf60f510043197ff0d43e9deed9ecf867f36b25d835",
+  "image_id": "sha256:fc9238c2f363bf70fb0c17707393ed17f9d1b7575d96ca54b7485d1154f7d4cf",
   "builder_image_id": "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb",
   "builder_architecture": "linux/x86_64",
   "source_hashes": {
