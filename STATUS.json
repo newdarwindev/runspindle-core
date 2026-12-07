@@ -24,6 +24,14 @@
   },
   "contract_test_evidence": "docs/local-contract-tests.json",
   "contract_tests": "passed",
+  "issue_88_contract_matrix": {
+    "status": "component_matrix_passed_temporal_replay_and_database_clone_qualification_pending",
+    "evidence": "docs/issue-88-contract-matrix.md",
+    "tested_source": "8fd353625fb7724ae0aadd4b6ff16a36b4b3c898",
+    "all_features_all_targets": "passed",
+    "temporal_current_source_replay": "blocked_pinned_builder_archive_digest_unavailable",
+    "cloned_database_multi_writer": "not_supported_not_qualified"
+  },
   "delivery_outbox": {
     "evidence": "docs/delivery-runtime-tests.json",
     "real_Tether_transport": "blocked",
