@@ -60,5 +60,7 @@ Bounded unqualified Core #19 candidate: [fail-closed store reopening](../docs/ST
 
 [Scoped authority candidate](scoped-authority-v2.md) adds a separately versioned exact-destination admission and Outbox authority adapter. Component tests are distinct from blocked prepared-image/Temporal qualification; Core #16 remains open.
 
+Proposed Core H11 contract: [exact candidate approval v1](candidate-approval-v1.md). No implementation, Rust tests or Core/Refinery integration is claimed; issue #157 remains open.
+
 [Passive control readback](passive-control-readback.md) exposes scoped,
 historical control-head metadata for an independently admitted selection.

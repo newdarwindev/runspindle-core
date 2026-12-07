@@ -1,0 +1,91 @@
+# Exact candidate approval v1
+
+Status: proposed Core contract for issue #157. This document does not claim
+implementation, runtime activation, serving, or qualification.
+
+## Purpose
+
+An optimizer score, successful evaluation, artifact acceptance, or serving
+readback does not approve a model candidate. Approval is a separately
+authenticated decision over immutable candidate bytes and the complete
+evaluation evidence used to make that decision.
+
+The v1 approval scope is one candidate in one serving namespace and generation.
+It never grants provider access, changes task permissions, starts a load, or
+allows output publication by itself.
+
+## Approval subject
+
+The canonical approval request binds all of the following:
+
+- protocol version `runspindle.candidate-approval.v1`;
+- serving namespace and generation;
+- candidate identifier, revision, artifact identifier and SHA-256 digest;
+- baseline identifier, revision and digest;
+- locked dataset manifest digest and held-out split digest;
+- evaluation, safety, cost and budget receipt digests;
+- exact predecessor candidate reference for rollback;
+- policy revision and approval request identifier.
+
+Every identifier is closed-schema, bounded, and validated. Digests are
+lowercase SHA-256 hex. The canonical encoding rejects duplicate keys, unknown
+fields, floats, noncanonical aliases, trailing bytes and oversized messages.
+The approval signature has a domain distinct from producer, validator,
+admission and delivery signatures.
+
+## Verification and retention
+
+Core resolves the approver key and role from current authoritative trust state
+for each verification. Requests cannot supply or select trust roots. The
+signature covers the complete canonical request. Verification also checks:
+
+1. candidate bytes read from the immutable Core artifact store hash to the
+   declared candidate digest;
+2. each evidence object exists, is immutable, and hashes to the declared
+   digest;
+3. the locked split and baseline references match the evaluation receipts;
+4. measured spend is within the signed global budget and all required safety
+   and held-out gates pass;
+5. approval authority is valid for this namespace, candidate, policy,
+   generation and time interval;
+6. the request generation equals the current generation and the predecessor
+   digest equals the current approved candidate.
+
+The immutable approval record retains the exact request, signature, signer
+identity, trust epoch, evidence references and receipt digest. Duplicate exact
+requests return the retained record. Any changed candidate bytes, evidence,
+policy, namespace, generation, predecessor or signature conflicts and fails
+closed. Stale generations cannot replace a newer record. Records are bounded;
+capacity exhaustion rejects new approvals without evicting history.
+
+## Serving boundary
+
+Approval is an authorization fact, not a serving observation. A separate
+serving controller must load only the approved digest, independently attest
+the loaded digest before settling an interrupted load, and retain the prior
+approved version until the new load is observed. Rollback must identify the
+exact approved predecessor and its generation. A failed, unavailable or
+conflicting readback remains unknown and cannot be reported as a successful
+load or rollback.
+
+No model output is publishable merely because the candidate is approved or
+loaded. Output readback and output authorization remain separate.
+
+## Required Core tests before any qualification claim
+
+- correct signed request for the current generation succeeds;
+- forged signer, unsigned input, wrong role, revoked key and expired request
+  fail without a retained approval;
+- changed candidate bytes and every changed evidence digest fail;
+- missing cost, safety, held-out or budget evidence fails;
+- stale and skipped generations, wrong predecessor and replay after a newer
+  approval fail;
+- exact replay returns the same retained approval without changing state;
+- capacity, concurrent conflict and fresh-process recovery retain the same
+  exact approval or fail closed;
+- none of these cases starts a serving load or changes the current approved
+  version.
+
+Qualification still requires the Core-only mode and the joint pinned
+Core/Refinery scenario to pass independently, including a deliberately broken
+case detected by the independent scorer. Live provider trials remain separate.
