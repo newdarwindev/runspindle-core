@@ -15,7 +15,13 @@ requires the current candidate-approver role and exact namespace/candidate/
 policy/generation grant, verifies Ed25519, and reads every referenced immutable
 artifact from Core's existing artifact store. Typed evidence rejects unknown or
 duplicate fields. Evaluation, safety, measured spend and call counts must pass
-the held-out and request-bound budget checks.
+the held-out and request-bound budget checks. Spend and provider calls are also
+aggregated across all accepted approvals in the database, across namespaces
+and generations. The first accepted request establishes the ceiling; later
+requests may keep or lower it, never raise it. The requested ceiling must also
+fit within the current TrustSource grant. Aggregation is recomputed
+transactionally from immutable retained approvals, so exact replay does not
+charge twice and failed requests do not consume budget.
 
 The independent approval database retains canonical request bytes, signature,
 signer, trust epoch and receipt digest behind immutable rows. An immediate
@@ -27,14 +33,16 @@ authorize output, call a model provider, or implement rollback itself.
 ## Checks and remaining scope
 
 `CARGO_TARGET_DIR=/srv/builds/cargo cargo test --features candidate-approval
---test candidate_approval` passes three synthetic tests covering exact replay
-after reopen and generation advance; forged, expired, revoked and wrong-role
-approvals; and failed safety, held-out and budget evidence. `cargo fmt --all
+--test candidate_approval` passes synthetic tests covering exact replay after
+reopen and generation advance; forged, expired, revoked and wrong-role
+approvals; failed safety, held-out and budget evidence; cumulative global budget
+enforcement; and eight-contender same-generation and cross-namespace races.
+`cargo fmt --all
 -- --check`, `git diff --check` and `python3 tools/check_scaffold.py` pass.
 
 The component currently has an injected `TrustSource` trait and synthetic keys
 only. There is no production trust database or key lifecycle, signed runtime
-wire adapter, concurrency stress test, independent Core-only receipt, or
-Core/Refinery joint serving run. No production serving or live model
+wire adapter, independent Core-only receipt, or Core/Refinery joint serving
+run. No production serving or live model
 qualification is claimed. Root issue #157 remains open until those lanes and
 the exact predecessor/loaded-digest recovery are qualified.

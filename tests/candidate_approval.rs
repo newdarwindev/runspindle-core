@@ -60,6 +60,9 @@ struct Trust {
     revoked: bool,
     role: String,
     epoch: u64,
+    namespace: String,
+    max_spend_microusd: u64,
+    max_provider_calls: u64,
     candidate_sha256: String,
     policy_revision: String,
     generation: u64,
@@ -70,6 +73,9 @@ impl Trust {
             revoked: false,
             role: "candidate_approver".into(),
             epoch: 4,
+            namespace: request.namespace.clone(),
+            max_spend_microusd: 20,
+            max_provider_calls: 100,
             candidate_sha256: request.candidate.sha256.clone(),
             policy_revision: request.policy_revision.clone(),
             generation: request.generation,
@@ -87,7 +93,7 @@ impl TrustSource for Trust {
         generation: u64,
     ) -> anyhow::Result<Approver> {
         anyhow::ensure!(
-            issuer == "review-team" && key_id == "key-1" && namespace == "local",
+            issuer == "review-team" && key_id == "key-1" && namespace == self.namespace,
             "unknown approver"
         );
         anyhow::ensure!(
@@ -103,6 +109,8 @@ impl TrustSource for Trust {
             candidate_sha256: self.candidate_sha256.clone(),
             policy_revision: self.policy_revision.clone(),
             generation: self.generation,
+            max_spend_microusd: self.max_spend_microusd,
+            max_provider_calls: self.max_provider_calls,
             role: self.role.clone(),
             trust_epoch: self.epoch,
             public_key: key().public_key().as_ref().to_vec(),
@@ -165,7 +173,7 @@ fn request(store: &mut Store) -> ApprovalRequest {
         &json(&BudgetReceipt {
             version: VERSION.into(),
             max_spend_microusd: 20,
-            max_provider_calls: 4,
+            max_provider_calls: 100,
         }),
     );
     ApprovalRequest {
@@ -188,6 +196,49 @@ fn request(store: &mut Store) -> ApprovalRequest {
         not_before_ms: 100,
         expires_at_ms: 10_000,
     }
+}
+fn set_evaluation_cost(
+    store: &mut Store,
+    request: &mut ApprovalRequest,
+    id: &str,
+    heldout_cases: u64,
+    spend_microusd: u64,
+    provider_calls: u64,
+) {
+    request.evaluation = put(
+        store,
+        &format!("{id}-evaluation"),
+        &json(&EvaluationReceipt {
+            version: VERSION.into(),
+            candidate_sha256: request.candidate.sha256.clone(),
+            baseline_sha256: request.baseline.sha256.clone(),
+            dataset_manifest_sha256: request.dataset_manifest.sha256.clone(),
+            heldout_split_sha256: request.heldout_split.sha256.clone(),
+            policy_revision: request.policy_revision.clone(),
+            heldout_passed: true,
+            heldout_cases,
+        }),
+    );
+    request.safety = put(
+        store,
+        &format!("{id}-safety"),
+        &json(&SafetyReceipt {
+            version: VERSION.into(),
+            evaluation_sha256: request.evaluation.sha256.clone(),
+            policy_revision: request.policy_revision.clone(),
+            passed: true,
+        }),
+    );
+    request.cost = put(
+        store,
+        &format!("{id}-cost"),
+        &json(&CostReceipt {
+            version: VERSION.into(),
+            evaluation_sha256: request.evaluation.sha256.clone(),
+            spend_microusd,
+            provider_calls,
+        }),
+    );
 }
 fn signed(req: &ApprovalRequest) -> String {
     hex(key().sign(&req.signing_bytes().unwrap()).as_ref())
@@ -218,10 +269,44 @@ fn exact_approval_is_durable_idempotent_and_generation_bound() {
             .unwrap(),
         first
     );
+    let mut other_namespace = req.clone();
+    other_namespace.namespace = "other-serving-namespace".into();
+    other_namespace.request_id = "approval-other-namespace".into();
+    other_namespace.budget = put(
+        &mut artifacts,
+        "other-namespace-budget",
+        &json(&BudgetReceipt {
+            version: VERSION.into(),
+            max_spend_microusd: 21,
+            max_provider_calls: 100,
+        }),
+    );
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &other_namespace,
+            &signed(&other_namespace),
+            &Trust::for_request(&other_namespace),
+            1000,
+        )
+        .is_err());
+    let mut repeated_evaluation = req.clone();
+    repeated_evaluation.namespace = "other-serving-namespace".into();
+    repeated_evaluation.request_id = "approval-reused-evaluation".into();
+    approvals
+        .approve(
+            &artifacts,
+            &repeated_evaluation,
+            &signed(&repeated_evaluation),
+            &Trust::for_request(&repeated_evaluation),
+            1000,
+        )
+        .unwrap();
     let mut next = request(&mut artifacts);
     next.generation = 1;
     next.request_id = "approval-2".into();
     next.predecessor = Some(req.candidate.clone());
+    set_evaluation_cost(&mut artifacts, &mut next, "evaluation-1", 3, 10, 3);
     let mut wrong_predecessor = next.clone();
     wrong_predecessor.request_id = "approval-wrong-predecessor".into();
     wrong_predecessor.predecessor = Some(req.baseline.clone());
@@ -235,6 +320,26 @@ fn exact_approval_is_durable_idempotent_and_generation_bound() {
         )
         .is_err());
     let next_sig = signed(&next);
+    let mut raised_budget = next.clone();
+    raised_budget.request_id = "approval-raised-budget".into();
+    raised_budget.budget = put(
+        &mut artifacts,
+        "raised-budget",
+        &json(&BudgetReceipt {
+            version: VERSION.into(),
+            max_spend_microusd: 21,
+            max_provider_calls: 100,
+        }),
+    );
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &raised_budget,
+            &signed(&raised_budget),
+            &Trust::for_request(&raised_budget),
+            1000,
+        )
+        .is_err());
     approvals
         .approve(
             &artifacts,
@@ -244,6 +349,57 @@ fn exact_approval_is_durable_idempotent_and_generation_bound() {
             1000,
         )
         .unwrap();
+    approvals
+        .approve(
+            &artifacts,
+            &next,
+            &next_sig,
+            &Trust::for_request(&next),
+            1000,
+        )
+        .unwrap();
+    let mut over_calls = next.clone();
+    over_calls.generation = 2;
+    over_calls.request_id = "approval-over-global-calls".into();
+    over_calls.predecessor = Some(next.candidate.clone());
+    over_calls.budget = put(
+        &mut artifacts,
+        "lower-global-call-budget",
+        &json(&BudgetReceipt {
+            version: VERSION.into(),
+            max_spend_microusd: 20,
+            max_provider_calls: 5,
+        }),
+    );
+    set_evaluation_cost(&mut artifacts, &mut over_calls, "evaluation-calls", 4, 0, 1);
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &over_calls,
+            &signed(&over_calls),
+            &Trust::for_request(&over_calls),
+            1000,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("global candidate budget exceeded"));
+    let mut over_budget = next.clone();
+    over_budget.generation = 2;
+    over_budget.request_id = "approval-over-global-budget".into();
+    over_budget.predecessor = Some(next.candidate.clone());
+    set_evaluation_cost(&mut artifacts, &mut over_budget, "evaluation-2", 4, 11, 1);
+    let over_budget_signature = signed(&over_budget);
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &over_budget,
+            &over_budget_signature,
+            &Trust::for_request(&over_budget),
+            1000,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("global candidate budget exceeded"));
     assert!(approvals
         .approve(&artifacts, &req, &signature, &trust, 1000)
         .is_ok());
@@ -308,6 +464,75 @@ fn concurrent_approvals_for_one_generation_commit_exactly_one_head() {
 }
 
 #[test]
+fn concurrent_namespaces_cannot_exceed_the_global_budget() {
+    const CONTENDERS: usize = 8;
+    let temp = Temp::new();
+    let artifact_path = temp.file("artifacts.sqlite");
+    let approvals_path = temp.file("approvals.sqlite");
+    let mut artifacts = Store::open(&artifact_path).unwrap();
+    let base_request = request(&mut artifacts);
+    let requests: Vec<_> = (0..CONTENDERS)
+        .map(|index| {
+            let mut request = base_request.clone();
+            request.namespace = format!("serving-{index}");
+            request.request_id = format!("global-budget-{index}");
+            set_evaluation_cost(
+                &mut artifacts,
+                &mut request,
+                &format!("concurrent-{index}"),
+                index as u64 + 1,
+                10,
+                index as u64 + 2,
+            );
+            request
+        })
+        .collect();
+    drop(artifacts);
+
+    let barrier = Arc::new(Barrier::new(CONTENDERS));
+    let workers: Vec<_> = requests
+        .into_iter()
+        .map(|request| {
+            let signature = signed(&request);
+            let trust = Trust::for_request(&request);
+            let artifact_path = artifact_path.clone();
+            let approvals_path = approvals_path.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                let artifacts = Store::open(artifact_path).unwrap();
+                let mut approvals = ApprovalStore::open(approvals_path).unwrap();
+                barrier.wait();
+                let accepted = approvals
+                    .approve(&artifacts, &request, &signature, &trust, 1000)
+                    .is_ok();
+                (request, signature, trust, accepted)
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    let accepted: Vec<_> = results
+        .iter()
+        .filter(|(_, _, _, accepted)| *accepted)
+        .collect();
+    assert_eq!(accepted.len(), 2, "global spend must stop at its ceiling");
+
+    let artifacts = Store::open(&artifact_path).unwrap();
+    let mut approvals = ApprovalStore::open(&approvals_path).unwrap();
+    for (request, signature, trust, was_accepted) in results {
+        let replay = approvals.approve(&artifacts, &request, &signature, &trust, 1000);
+        assert_eq!(
+            replay.is_ok(),
+            was_accepted,
+            "unexpected result for {}",
+            request.namespace
+        );
+    }
+}
+
+#[test]
 fn forged_revoked_wrong_role_expired_and_changed_requests_fail() {
     let temp = Temp::new();
     let mut artifacts = Store::open(temp.file("artifacts.sqlite")).unwrap();
@@ -346,6 +571,18 @@ fn forged_revoked_wrong_role_expired_and_changed_requests_fail() {
         .is_err());
     assert!(approvals
         .approve(&artifacts, &req, &signature, &good, 10_000)
+        .is_err());
+    assert!(approvals
+        .approve(
+            &artifacts,
+            &req,
+            &signature,
+            &Trust {
+                max_spend_microusd: 9,
+                ..good.clone()
+            },
+            1000,
+        )
         .is_err());
     let mut changed = req.clone();
     changed.policy_revision = "other".into();

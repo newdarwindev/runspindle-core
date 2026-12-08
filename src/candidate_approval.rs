@@ -4,10 +4,12 @@
 //! access, or claim serving/output state. Trust is resolved afresh per request.
 use crate::durable::{self, ArtifactRef, Store};
 use ring::signature::{UnparsedPublicKey, ED25519};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 pub const VERSION: &str = "runspindle.candidate-approval.v1";
 pub const DOMAIN: &[u8] = b"runspindle.candidate-approval.v1\0ed25519\0";
@@ -134,6 +136,8 @@ pub struct Approver {
     pub candidate_sha256: String,
     pub policy_revision: String,
     pub generation: u64,
+    pub max_spend_microusd: u64,
+    pub max_provider_calls: u64,
     pub role: String,
     pub trust_epoch: u64,
     pub public_key: Vec<u8>,
@@ -311,6 +315,7 @@ impl ApprovalStore {
             &request.policy_revision,
             request.generation,
         )?;
+        let request_budget: BudgetReceipt = typed(&artifacts.bytes(&request.budget)?)?;
         anyhow::ensure!(
             !approver.revoked
                 && approver.role == "candidate_approver"
@@ -320,6 +325,9 @@ impl ApprovalStore {
                 && approver.candidate_sha256 == request.candidate.sha256
                 && approver.policy_revision == request.policy_revision
                 && approver.generation == request.generation
+                && request_budget.version == VERSION
+                && request_budget.max_spend_microusd <= approver.max_spend_microusd
+                && request_budget.max_provider_calls <= approver.max_provider_calls
                 && valid_id(&approver.issuer)
                 && valid_id(&approver.key_id)
                 && approver.trust_epoch > 0
@@ -387,6 +395,7 @@ impl ApprovalStore {
         if let Some(reference) = &request.predecessor {
             artifacts.bytes(reference)?;
         }
+        verify_global_budget(&tx, artifacts, request)?;
         let count: u64 =
             tx.query_row("SELECT count(*) FROM candidate_approvals", [], |r| r.get(0))?;
         anyhow::ensure!(count < CAPACITY, "approval history capacity");
@@ -408,6 +417,92 @@ impl ApprovalStore {
         tx.commit()?;
         Ok(record)
     }
+}
+
+fn verify_global_budget(
+    tx: &Transaction<'_>,
+    store: &Store,
+    request: &ApprovalRequest,
+) -> anyhow::Result<()> {
+    let mut statement = tx.prepare("SELECT request FROM candidate_approvals")?;
+    let retained = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+
+    let mut ceiling: Option<(u64, u64)> = None;
+    let mut spend = 0_u64;
+    let mut calls = 0_u64;
+    let mut evaluations = HashMap::<String, CostReceipt>::new();
+    for bytes in retained {
+        let approved: ApprovalRequest = serde_json::from_slice(&bytes)?;
+        let budget: BudgetReceipt = typed(&store.bytes(&approved.budget)?)?;
+        let cost: CostReceipt = typed(&store.bytes(&approved.cost)?)?;
+        anyhow::ensure!(
+            budget.version == VERSION && cost.version == VERSION,
+            "invalid retained budget evidence"
+        );
+        ceiling = Some(match ceiling {
+            Some((max_spend, max_calls)) => (
+                max_spend.min(budget.max_spend_microusd),
+                max_calls.min(budget.max_provider_calls),
+            ),
+            None => (budget.max_spend_microusd, budget.max_provider_calls),
+        });
+        anyhow::ensure!(
+            cost.evaluation_sha256 == approved.evaluation.sha256,
+            "retained cost is not bound to its evaluation"
+        );
+        if let Some(previous) = evaluations.get(&approved.evaluation.sha256) {
+            anyhow::ensure!(
+                previous == &cost,
+                "conflicting cost evidence for one evaluation"
+            );
+        } else {
+            evaluations.insert(approved.evaluation.sha256.clone(), cost.clone());
+            spend = spend
+                .checked_add(cost.spend_microusd)
+                .ok_or_else(|| anyhow::anyhow!("global spend overflow"))?;
+            calls = calls
+                .checked_add(cost.provider_calls)
+                .ok_or_else(|| anyhow::anyhow!("global provider-call overflow"))?;
+        }
+    }
+
+    let budget: BudgetReceipt = typed(&store.bytes(&request.budget)?)?;
+    let cost: CostReceipt = typed(&store.bytes(&request.cost)?)?;
+    anyhow::ensure!(
+        budget.version == VERSION && cost.version == VERSION,
+        "invalid global budget evidence"
+    );
+    if let Some((max_spend, max_calls)) = ceiling {
+        anyhow::ensure!(
+            budget.max_spend_microusd <= max_spend && budget.max_provider_calls <= max_calls,
+            "global budget ceiling increased"
+        );
+    }
+    anyhow::ensure!(
+        cost.evaluation_sha256 == request.evaluation.sha256,
+        "cost evidence is not bound to its evaluation"
+    );
+    if let Some(previous) = evaluations.get(&request.evaluation.sha256) {
+        anyhow::ensure!(
+            previous == &cost,
+            "conflicting cost evidence for one evaluation"
+        );
+    } else {
+        spend = spend
+            .checked_add(cost.spend_microusd)
+            .ok_or_else(|| anyhow::anyhow!("global spend overflow"))?;
+        calls = calls
+            .checked_add(cost.provider_calls)
+            .ok_or_else(|| anyhow::anyhow!("global provider-call overflow"))?;
+    }
+    anyhow::ensure!(
+        spend <= budget.max_spend_microusd && calls <= budget.max_provider_calls,
+        "global candidate budget exceeded"
+    );
+    Ok(())
 }
 
 fn verify_evidence(store: &Store, request: &ApprovalRequest) -> anyhow::Result<()> {

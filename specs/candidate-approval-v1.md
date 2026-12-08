@@ -46,7 +46,10 @@ signature covers the complete canonical request. Verification also checks:
 2. each evidence object exists, is immutable, and hashes to the declared
    digest;
 3. the locked split and baseline references match the evaluation receipts;
-4. measured spend is within the signed global budget and all required safety
+4. measured spend and provider calls remain within the cumulative budget for
+   the approval store across all namespaces and generations; later requests may
+   not raise the ceiling established by the first approval, and the requested
+   ceiling does not exceed the current TrustSource grant; all required safety
    and held-out gates pass;
 5. approval authority is valid for this namespace, candidate, policy,
    generation and time interval;
@@ -84,7 +87,12 @@ loaded. Output readback and output authorization remain separate.
   approval fail;
 - exact replay returns the same retained approval without changing state;
 - capacity, concurrent conflict and fresh-process recovery retain the same
-  exact approval or fail closed;
+  exact approval or fail closed, including simultaneous approvals in separate
+  namespaces sharing the global budget;
+- successive accepted generations aggregate approval costs under the
+  original global ceiling; a different namespace cannot raise that ceiling;
+  an over-budget generation or raised ceiling fails without retaining an
+  approval;
 - none of these cases starts a serving load or changes the current approved
   version.
 
