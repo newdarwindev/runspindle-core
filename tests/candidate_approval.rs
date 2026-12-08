@@ -10,7 +10,11 @@ use runspindle_core::{
 };
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Barrier,
+    },
+    thread,
 };
 
 static ID: AtomicU64 = AtomicU64::new(0);
@@ -243,6 +247,64 @@ fn exact_approval_is_durable_idempotent_and_generation_bound() {
     assert!(approvals
         .approve(&artifacts, &req, &signature, &trust, 1000)
         .is_ok());
+}
+
+#[test]
+fn concurrent_approvals_for_one_generation_commit_exactly_one_head() {
+    const CONTENDERS: usize = 8;
+    let temp = Temp::new();
+    let artifact_path = temp.file("artifacts.sqlite");
+    let approvals_path = temp.file("approvals.sqlite");
+    let mut artifacts = Store::open(&artifact_path).unwrap();
+    let base_request = request(&mut artifacts);
+    drop(artifacts);
+
+    let barrier = Arc::new(Barrier::new(CONTENDERS));
+    let workers: Vec<_> = (0..CONTENDERS)
+        .map(|index| {
+            let mut request = base_request.clone();
+            request.request_id = format!("concurrent-approval-{index}");
+            let signature = signed(&request);
+            let trust = Trust::for_request(&request);
+            let artifact_path = artifact_path.clone();
+            let approvals_path = approvals_path.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                let artifacts = Store::open(artifact_path).unwrap();
+                let mut approvals = ApprovalStore::open(approvals_path).unwrap();
+                barrier.wait();
+                let accepted = approvals
+                    .approve(&artifacts, &request, &signature, &trust, 1000)
+                    .is_ok();
+                (request, signature, trust, accepted)
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    let accepted: Vec<_> = results
+        .iter()
+        .filter(|(_, _, _, accepted)| *accepted)
+        .collect();
+    assert_eq!(
+        accepted.len(),
+        1,
+        "one generation may accept only one request"
+    );
+
+    let artifacts = Store::open(&artifact_path).unwrap();
+    let mut approvals = ApprovalStore::open(&approvals_path).unwrap();
+    for (request, signature, trust, was_accepted) in results {
+        let replay = approvals.approve(&artifacts, &request, &signature, &trust, 1000);
+        assert_eq!(
+            replay.is_ok(),
+            was_accepted,
+            "unexpected result for {}",
+            request.request_id
+        );
+    }
 }
 
 #[test]
