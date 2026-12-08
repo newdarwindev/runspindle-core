@@ -156,10 +156,10 @@
   "candidate_approval": {
     "feature": "candidate-approval",
     "contract": "runspindle.candidate-approval.v1",
-    "implementation": "opt_in_signed_candidate_receipt_and_immutable_generation_store",
+    "implementation": "opt_in_signed_candidate_receipts_global_budget_and_operator_managed_sqlite_trust_source",
     "evidence": "docs/CANDIDATE_APPROVAL.md",
-    "component_tests": "passed_synthetic_three_tests",
-    "production_trust_source": "not_implemented",
+    "component_tests": "passed_synthetic_six_tests",
+    "production_trust_source": "operator_managed_sqlite_candidate_not_deployment_qualified",
     "serving_activation": "not_implemented",
     "core_refinery_joint_qualification": "not_run",
     "issue_157": "open_partial_component_candidate"

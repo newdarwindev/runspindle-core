@@ -3,7 +3,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use runspindle_core::{
     candidate_approval::{
         ApprovalRequest, ApprovalStore, Approver, BudgetReceipt, CostReceipt, EvaluationReceipt,
-        SafetyReceipt, TrustSource, VERSION,
+        SafetyReceipt, SqliteTrustSource, TrustSource, TrustStore, VERSION,
     },
     durable::{self, ArtifactRef, Store},
     runtime::Binding,
@@ -40,6 +40,9 @@ impl Drop for Temp {
 }
 fn key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap()
+}
+fn rotated_key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap()
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -530,6 +533,101 @@ fn concurrent_namespaces_cannot_exceed_the_global_budget() {
             request.namespace
         );
     }
+}
+
+#[test]
+fn sqlite_trust_source_reloads_grants_and_revocations() {
+    let temp = Temp::new();
+    let mut artifacts = Store::open(temp.file("artifacts.sqlite")).unwrap();
+    let req = request(&mut artifacts);
+    let grant = Trust::for_request(&req)
+        .resolve(
+            &req.approver_issuer,
+            &req.approver_key_id,
+            &req.namespace,
+            &req.candidate.sha256,
+            &req.policy_revision,
+            req.generation,
+        )
+        .unwrap();
+    let mut trust_store = TrustStore::open(temp.file("trust.sqlite")).unwrap();
+    trust_store.grant(&grant).unwrap();
+    let source: SqliteTrustSource = trust_store.source();
+    assert_eq!(
+        source
+            .resolve(
+                &req.approver_issuer,
+                &req.approver_key_id,
+                &req.namespace,
+                &req.candidate.sha256,
+                &req.policy_revision,
+                req.generation,
+            )
+            .unwrap(),
+        grant
+    );
+    assert!(source
+        .resolve(
+            &req.approver_issuer,
+            &req.approver_key_id,
+            "wrong-namespace",
+            &req.candidate.sha256,
+            &req.policy_revision,
+            req.generation,
+        )
+        .is_err());
+
+    let signature = signed(&req);
+    let mut approvals = ApprovalStore::open(temp.file("approvals.sqlite")).unwrap();
+    approvals
+        .approve(&artifacts, &req, &signature, &source, 1000)
+        .unwrap();
+    trust_store.revoke(&grant).unwrap();
+    trust_store.revoke(&grant).unwrap();
+    assert!(
+        source
+            .resolve(
+                &req.approver_issuer,
+                &req.approver_key_id,
+                &req.namespace,
+                &req.candidate.sha256,
+                &req.policy_revision,
+                req.generation,
+            )
+            .unwrap()
+            .revoked
+    );
+    assert!(approvals
+        .approve(&artifacts, &req, &signature, &source, 1000)
+        .is_err());
+    let mut next = req.clone();
+    next.generation = 1;
+    next.request_id = "approval-after-key-rotation".into();
+    next.approver_key_id = "key-2".into();
+    next.predecessor = Some(req.candidate.clone());
+    let mut rotated_grant = grant;
+    rotated_grant.key_id = next.approver_key_id.clone();
+    rotated_grant.generation = next.generation;
+    rotated_grant.trust_epoch = 5;
+    rotated_grant.public_key = rotated_key().public_key().as_ref().to_vec();
+    trust_store.grant(&rotated_grant).unwrap();
+    assert_eq!(
+        source
+            .resolve(
+                &next.approver_issuer,
+                &next.approver_key_id,
+                &next.namespace,
+                &next.candidate.sha256,
+                &next.policy_revision,
+                next.generation,
+            )
+            .unwrap(),
+        rotated_grant
+    );
+    let next_signature = hex(rotated_key().sign(&next.signing_bytes().unwrap()).as_ref());
+    approvals
+        .approve(&artifacts, &next, &next_signature, &source, 1000)
+        .unwrap();
 }
 
 #[test]

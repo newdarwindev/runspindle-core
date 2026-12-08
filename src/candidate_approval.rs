@@ -9,7 +9,11 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const VERSION: &str = "runspindle.candidate-approval.v1";
 pub const DOMAIN: &[u8] = b"runspindle.candidate-approval.v1\0ed25519\0";
@@ -157,6 +161,232 @@ pub trait TrustSource {
         generation: u64,
     ) -> anyhow::Result<Approver>;
 }
+
+const TRUST_SCHEMA: &[(&str, &str, &str)] = &[
+    ("table", "approver_grants", "CREATE TABLE approver_grants(issuer TEXT NOT NULL,key_id TEXT NOT NULL,namespace TEXT NOT NULL,candidate_sha256 TEXT NOT NULL,policy_revision TEXT NOT NULL,generation INTEGER NOT NULL CHECK(generation>=0),trust_epoch INTEGER NOT NULL CHECK(trust_epoch>0),public_key BLOB NOT NULL CHECK(length(public_key)=32),not_before_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>not_before_ms),max_spend_microusd INTEGER NOT NULL CHECK(max_spend_microusd>=0),max_provider_calls INTEGER NOT NULL CHECK(max_provider_calls>=0),PRIMARY KEY(issuer,key_id,namespace,candidate_sha256,policy_revision,generation,trust_epoch));"),
+    ("table", "approver_revocations", "CREATE TABLE approver_revocations(issuer TEXT NOT NULL,key_id TEXT NOT NULL,namespace TEXT NOT NULL,candidate_sha256 TEXT NOT NULL,policy_revision TEXT NOT NULL,generation INTEGER NOT NULL,trust_epoch INTEGER NOT NULL,PRIMARY KEY(issuer,key_id,namespace,candidate_sha256,policy_revision,generation,trust_epoch));"),
+    ("trigger", "approver_grants_immutable", "CREATE TRIGGER approver_grants_immutable BEFORE UPDATE ON approver_grants BEGIN SELECT RAISE(ABORT,'immutable approver grant');END;"),
+    ("trigger", "approver_grants_retained", "CREATE TRIGGER approver_grants_retained BEFORE DELETE ON approver_grants BEGIN SELECT RAISE(ABORT,'retained approver grant');END;"),
+    ("trigger", "approver_revocations_immutable", "CREATE TRIGGER approver_revocations_immutable BEFORE UPDATE ON approver_revocations BEGIN SELECT RAISE(ABORT,'immutable approver revocation');END;"),
+    ("trigger", "approver_revocations_retained", "CREATE TRIGGER approver_revocations_retained BEFORE DELETE ON approver_revocations BEGIN SELECT RAISE(ABORT,'retained approver revocation');END;"),
+];
+
+/// Operator-managed trust root; protect its path and write access in deployment.
+pub struct TrustStore {
+    path: PathBuf,
+    connection: Connection,
+}
+
+/// Reopens the protected trust database for every resolution to observe revocation.
+pub struct SqliteTrustSource {
+    path: PathBuf,
+}
+
+impl TrustStore {
+    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        anyhow::ensure!(
+            !path.as_os_str().is_empty() && path.as_os_str() != ":memory:",
+            "candidate trust store requires a file path"
+        );
+        let mut connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        anyhow::ensure!(
+            connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?
+                == "wal",
+            "candidate trust store requires WAL"
+        );
+        connection.execute_batch("PRAGMA synchronous=FULL;PRAGMA max_page_count=65536;")?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: u64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        anyhow::ensure!(
+            version == 0 || version == 1,
+            "unsupported candidate trust schema"
+        );
+        if version == 0 {
+            let objects: u64 = tx.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(objects == 0, "unversioned nonempty candidate trust store");
+            for (_, _, sql) in TRUST_SCHEMA {
+                tx.execute_batch(sql)?;
+            }
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        trust_schema(&tx)?;
+        tx.commit()?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            connection,
+        })
+    }
+
+    pub fn source(&self) -> SqliteTrustSource {
+        SqliteTrustSource {
+            path: self.path.clone(),
+        }
+    }
+
+    pub fn grant(&mut self, approver: &Approver) -> anyhow::Result<()> {
+        validate_approver(approver)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        trust_schema(&tx)?;
+        tx.execute(
+            "INSERT INTO approver_grants VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                approver.issuer,
+                approver.key_id,
+                approver.namespace,
+                approver.candidate_sha256,
+                approver.policy_revision,
+                i64::try_from(approver.generation)?,
+                i64::try_from(approver.trust_epoch)?,
+                approver.public_key,
+                i64::try_from(approver.not_before_ms)?,
+                i64::try_from(approver.expires_at_ms)?,
+                i64::try_from(approver.max_spend_microusd)?,
+                i64::try_from(approver.max_provider_calls)?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn revoke(&mut self, approver: &Approver) -> anyhow::Result<()> {
+        validate_approver(approver)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        trust_schema(&tx)?;
+        let identity = params![
+            approver.issuer,
+            approver.key_id,
+            approver.namespace,
+            approver.candidate_sha256,
+            approver.policy_revision,
+            i64::try_from(approver.generation)?,
+            i64::try_from(approver.trust_epoch)?,
+        ];
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM approver_grants WHERE issuer=?1 AND key_id=?2 AND namespace=?3 AND candidate_sha256=?4 AND policy_revision=?5 AND generation=?6 AND trust_epoch=?7)",
+            identity,
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "unknown candidate approver grant");
+        tx.execute(
+            "INSERT OR IGNORE INTO approver_revocations VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            identity,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl TrustSource for SqliteTrustSource {
+    fn resolve(
+        &self,
+        issuer: &str,
+        key_id: &str,
+        namespace: &str,
+        candidate_sha256: &str,
+        policy_revision: &str,
+        generation: u64,
+    ) -> anyhow::Result<Approver> {
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA query_only=ON;")?;
+        trust_schema(&connection)?;
+        let grant: Option<(u64, Vec<u8>, u64, u64, u64, u64, bool)> = connection
+            .query_row(
+                "SELECT g.trust_epoch,g.public_key,g.not_before_ms,g.expires_at_ms,g.max_spend_microusd,g.max_provider_calls,EXISTS(SELECT 1 FROM approver_revocations r WHERE r.issuer=g.issuer AND r.key_id=g.key_id AND r.namespace=g.namespace AND r.candidate_sha256=g.candidate_sha256 AND r.policy_revision=g.policy_revision AND r.generation=g.generation AND r.trust_epoch=g.trust_epoch) FROM approver_grants g WHERE g.issuer=?1 AND g.key_id=?2 AND g.namespace=?3 AND g.candidate_sha256=?4 AND g.policy_revision=?5 AND g.generation=?6 ORDER BY g.trust_epoch DESC LIMIT 1",
+                params![issuer,key_id,namespace,candidate_sha256,policy_revision,i64::try_from(generation)?],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+            )
+            .optional()?;
+        let (
+            trust_epoch,
+            public_key,
+            not_before_ms,
+            expires_at_ms,
+            max_spend_microusd,
+            max_provider_calls,
+            revoked,
+        ) = grant.ok_or_else(|| anyhow::anyhow!("candidate approver grant not found"))?;
+        Ok(Approver {
+            issuer: issuer.to_owned(),
+            key_id: key_id.to_owned(),
+            namespace: namespace.to_owned(),
+            candidate_sha256: candidate_sha256.to_owned(),
+            policy_revision: policy_revision.to_owned(),
+            generation,
+            max_spend_microusd,
+            max_provider_calls,
+            role: "candidate_approver".into(),
+            trust_epoch,
+            public_key,
+            not_before_ms,
+            expires_at_ms,
+            revoked,
+        })
+    }
+}
+
+fn validate_approver(approver: &Approver) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        approver.role == "candidate_approver"
+            && valid_id(&approver.issuer)
+            && valid_id(&approver.key_id)
+            && valid_id(&approver.namespace)
+            && lowercase_hex(&approver.candidate_sha256, 64)
+            && valid_id(&approver.policy_revision)
+            && approver.trust_epoch > 0
+            && approver.public_key.len() == 32
+            && approver.not_before_ms < approver.expires_at_ms
+            && !approver.revoked,
+        "invalid candidate approver grant"
+    );
+    for value in [
+        approver.generation,
+        approver.trust_epoch,
+        approver.not_before_ms,
+        approver.expires_at_ms,
+        approver.max_spend_microusd,
+        approver.max_provider_calls,
+    ] {
+        i64::try_from(value)?;
+    }
+    Ok(())
+}
+
+fn trust_schema(connection: &Connection) -> anyhow::Result<()> {
+    let version: u64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    anyhow::ensure!(version == 1, "unsupported candidate trust schema");
+    for (kind, name, sql) in TRUST_SCHEMA {
+        let (found_kind, found_sql): (String, String) = connection.query_row(
+            "SELECT type,sql FROM sqlite_master WHERE name=?1",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(
+            found_kind == *kind && normalize_sql(&found_sql) == normalize_sql(sql),
+            "incompatible candidate trust schema"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRecord {

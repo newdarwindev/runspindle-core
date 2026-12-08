@@ -6,6 +6,13 @@ SQLite, Serde and SHA-256 dependencies. The default build does not activate the
 feature, install a trust source, or affect the existing artifact acceptance
 path.
 
+The feature includes an operator-managed SQLite `TrustStore` and
+`SqliteTrustSource`. Grant records are immutable, revocations are retained, and
+the read source reopens the database on each resolution so key rotations and
+revocations are visible. Database write access is the trust root for this
+adapter; there is no separate signed root-provisioning protocol or production
+key lifecycle in this candidate.
+
 `ApprovalRequest::signing_bytes` creates a domain-separated canonical message
 that binds the serving namespace and expected generation; candidate, baseline,
 dataset, held-out split, evaluation, safety, cost and budget artifact
@@ -36,13 +43,14 @@ authorize output, call a model provider, or implement rollback itself.
 --test candidate_approval` passes synthetic tests covering exact replay after
 reopen and generation advance; forged, expired, revoked and wrong-role
 approvals; failed safety, held-out and budget evidence; cumulative global budget
-enforcement; and eight-contender same-generation and cross-namespace races.
+enforcement; trust grant, exact-scope lookup, revocation and key rotation; and
+eight-contender same-generation and cross-namespace races (6 tests).
 `cargo fmt --all
 -- --check`, `git diff --check` and `python3 tools/check_scaffold.py` pass.
 
-The component currently has an injected `TrustSource` trait and synthetic keys
-only. There is no production trust database or key lifecycle, signed runtime
-wire adapter, independent Core-only receipt, or Core/Refinery joint serving
-run. No production serving or live model
+The trust source is operator-managed and tested only with synthetic keys. Its
+database write boundary is not yet provisioned by an independently signed root
+or qualified in deployment. There is no signed runtime wire adapter, independent
+Core-only receipt, or Core/Refinery joint serving run. No production serving or live model
 qualification is claimed. Root issue #157 remains open until those lanes and
 the exact predecessor/loaded-digest recovery are qualified.

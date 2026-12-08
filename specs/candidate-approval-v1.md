@@ -63,6 +63,11 @@ policy, namespace, generation, predecessor or signature conflicts and fails
 closed. Stale generations cannot replace a newer record. Records are bounded;
 capacity exhaustion rejects new approvals without evicting history.
 
+The current SQLite trust adapter treats protected database write access as its
+local operator trust root. Grant rows and revocations are immutable, and each
+resolution reopens the store. A separately signed root-provisioning and
+deployment key lifecycle are not part of this candidate.
+
 ## Serving boundary
 
 Approval is an authorization fact, not a serving observation. A separate
