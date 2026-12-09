@@ -1,5 +1,5 @@
-# Planned contents: Temporal retry/cancellation/replay and identity fixtures; not implemented.
-# Current scope: explicit blocked gate, no product success claimed.
+---
+# Local candidate: one fail-closed real Temporal invocation. No live run is implied.
 name: orchestration-test
 on:
   push:
@@ -11,12 +11,31 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  acceptance-blocked:
+  acceptance-temporal-contracts:
     runs-on: [self-hosted, linux, x64, runspindle-isolated, strix]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Require implementation and acceptance
-        run: python3 tools/acceptance_gate.py orchestration-test
+      - name: Checkout pinned Platform Temporal lane
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: newdarwindev/runspindle-platform
+          ref: da937c5b08ac8c310d226b432c5c46f673699739
+          path: platform
+          persist-credentials: false
+      - name: Run one pinned local Temporal candidate
+        shell: bash
+        run: |
+          set +e
+          python3 tools/orchestration_candidate.py \
+            --platform "$GITHUB_WORKSPACE/platform" \
+            --report "$RUNNER_TEMP/orchestration-temporal-receipt.json"
+          status=$?
+          if test -f "$RUNNER_TEMP/orchestration-temporal-receipt.json"; then
+            cat "$RUNNER_TEMP/orchestration-temporal-receipt.json" >> "$GITHUB_STEP_SUMMARY" || status=$?
+          else
+            status=1
+          fi
+          exit "$status"

@@ -8,7 +8,7 @@ import pathlib
 import subprocess
 import tempfile
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 if TYPE_CHECKING:
     from tools.history_loss_build import HistoryBuild
@@ -19,9 +19,15 @@ def validate(
     prepared: str | pathlib.Path,
     *,
     history_record: HistoryBuild | None = None,
+    candidate_manifest: str | pathlib.Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+    inspect_image: bool = True,
+    inspect_binary: bool = True,
 ) -> dict[str, Any]:
     root = pathlib.Path(root)
-    if history_record is not None:
+    if candidate_manifest is not None:
+        declared = json.loads(pathlib.Path(candidate_manifest).read_text())
+    elif history_record is not None:
         declared = history_record.runtime
     else:
         declared = json.loads((root / "docs/runtime-build.json").read_text())
@@ -71,67 +77,47 @@ def validate(
     image = declared["image_id"]
     if history_record is not None:
         history_record.require_current(root)
-    metadata = json.loads(
-        subprocess.check_output(
-            ["docker", "image", "inspect", image], text=True, timeout=30
-        )
-    )[0]
-    labels = metadata["Config"]["Labels"]
-    expected = {
-        "org.runspindle.source_sha256": hashlib.sha256(
-            json.dumps(source_hashes, sort_keys=True).encode()
-        ).hexdigest(),
-        "org.runspindle.binary_sha256": declared["binary_sha256"],
-        "org.runspindle.cargo_lock_sha256": source_hashes["Cargo.lock"],
-    }
-    if metadata["Id"] != image or any(labels.get(k) != v for k, v in expected.items()):
-        raise RuntimeError("prepared image ID or source/binary labels mismatch")
-    container = f"runspindle-core-inspect-{uuid.uuid4().hex}"
-    try:
-        subprocess.run(
-            [
-                "docker",
-                "create",
-                "--pull",
-                "never",
-                "--network",
-                "none",
-                "--name",
-                container,
-                image,
-            ],
-            check=True,
+    if inspect_image:
+        metadata_result = runner(
+            ["docker", "image", "inspect", image],
+            text=True,
             capture_output=True,
             timeout=30,
+            check=True,
         )
-        with tempfile.TemporaryDirectory(prefix="core-binary-inspect-") as tmp:
-            path = pathlib.Path(tmp) / "temporal-runtime"
-            subprocess.run(
-                [
-                    "docker",
-                    "cp",
-                    f"{container}:/usr/local/bin/temporal-runtime",
-                    str(path),
-                ],
+        metadata = json.loads(metadata_result.stdout)[0]
+        labels = metadata["Config"]["Labels"]
+        expected = {
+            "org.runspindle.source_sha256": hashlib.sha256(
+                json.dumps(source_hashes, sort_keys=True).encode()
+            ).hexdigest(),
+            "org.runspindle.binary_sha256": declared["binary_sha256"],
+            "org.runspindle.cargo_lock_sha256": source_hashes["Cargo.lock"],
+        }
+        if metadata["Id"] != image or any(labels.get(k) != v for k, v in expected.items()):
+            raise RuntimeError("prepared image ID or source/binary labels mismatch")
+    if inspect_binary:
+        container = f"runspindle-core-inspect-{uuid.uuid4().hex}"
+        try:
+            runner(
+                ["docker", "create", "--pull", "never", "--network", "none", "--name", container, image],
                 check=True,
                 capture_output=True,
                 timeout=30,
             )
-            if (
-                hashlib.sha256(path.read_bytes()).hexdigest()
-                != declared["binary_sha256"]
-            ):
-                raise RuntimeError("actual prepared executable bytes mismatch")
-    finally:
-        subprocess.run(
-            ["docker", "rm", "-f", container],
-            capture_output=True,
-            check=True,
-            timeout=30,
-        )
-        absent = subprocess.run(
-            ["docker", "inspect", container], capture_output=True, timeout=30
-        )
-        if absent.returncode == 0:
-            raise RuntimeError("binary inspection container leaked")
+            with tempfile.TemporaryDirectory(prefix="core-binary-inspect-") as tmp:
+                path = pathlib.Path(tmp) / "temporal-runtime"
+                runner(
+                    ["docker", "cp", f"{container}:/usr/local/bin/temporal-runtime", str(path)],
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                if hashlib.sha256(path.read_bytes()).hexdigest() != declared["binary_sha256"]:
+                    raise RuntimeError("actual prepared executable bytes mismatch")
+        finally:
+            runner(["docker", "rm", "-f", container], capture_output=True, check=True, timeout=30)
+            absent = runner(["docker", "inspect", container], capture_output=True, timeout=30, check=False)
+            if absent.returncode == 0:
+                raise RuntimeError("binary inspection container leaked")
     return cast(dict[str, Any], manifest)

@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from tools.temporal_local_no_rebuild import (
+    CORE_IMAGE_ID,
+    CORE_BASE,
+    EXPECTED_CONTEXT,
+    EXPECTED_DAEMON_ID,
+    PLATFORM_IMAGE_ID,
+    LocalDockerObserver,
+    LocalNoRebuildError,
+    PLATFORM_COMMIT,
+    PLATFORM_LANE_SHA256,
+    PLATFORM_PREPARED_SHA256,
+    PRIOR_LOCAL_RECEIPT_SHA256,
+    sha256_bytes,
+    inspect_pinned_image,
+    run_after_verified_preflight,
+    validate_cleanup_events,
+    validate_no_rebuild_events,
+    verify_live_container,
+    verify_prior_receipt,
+    verify_daemon,
+    verify_core_candidate_parent,
+)
+from tools.orchestration_candidate import read_event_receipt
+from tools.runtime_artifact import validate as validate_runtime_artifact
+
+
+def proc(argv: list[str], *, returncode: int = 0, stdout: str = "", stderr: str = ""):
+    return SimpleNamespace(args=argv, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def image_document(image_id: str = PLATFORM_IMAGE_ID, arch: str = "amd64") -> dict:
+    return {"Id": image_id, "Os": "linux", "Architecture": arch, "RepoDigests": []}
+
+
+class TemporalLocalNoRebuildTests(unittest.TestCase):
+    def test_mutable_or_off_by_one_reference_is_rejected_before_inspect(self):
+        calls = []
+
+        def runner(argv, **kwargs):
+            calls.append(argv)
+            return proc(argv, stdout=json.dumps(image_document()))
+
+        with self.assertRaisesRegex(LocalNoRebuildError, "mutable"):
+            inspect_pinned_image("runspindle-temporal:latest", PLATFORM_IMAGE_ID, runner=runner)
+        off_by_one = PLATFORM_IMAGE_ID[:-1] + ("0" if PLATFORM_IMAGE_ID[-1] != "0" else "1")
+        with self.assertRaisesRegex(LocalNoRebuildError, "differs from the pinned"):
+            inspect_pinned_image(off_by_one, PLATFORM_IMAGE_ID, runner=runner)
+        self.assertEqual(calls, [])
+
+    def test_confirmed_config_and_architecture_mismatches_fail(self):
+        cases = [
+            image_document(CORE_IMAGE_ID),
+            image_document(PLATFORM_IMAGE_ID, "arm64"),
+            {"Id": PLATFORM_IMAGE_ID, "Os": "linux", "Architecture": "amd64"},
+        ]
+        for document in cases:
+            with self.subTest(document=document):
+                calls = []
+
+                def runner(argv, **kwargs):
+                    calls.append(argv)
+                    return proc(argv, stdout=json.dumps(document))
+
+                with self.assertRaises(LocalNoRebuildError):
+                    inspect_pinned_image(PLATFORM_IMAGE_ID, PLATFORM_IMAGE_ID, runner=runner)
+                self.assertEqual(len(calls), 1)
+
+    def test_valid_exact_config_receipt_is_sanitized(self):
+        def runner(argv, **kwargs):
+            return proc(argv, stdout=json.dumps(image_document()))
+
+        self.assertEqual(
+            inspect_pinned_image(PLATFORM_IMAGE_ID, PLATFORM_IMAGE_ID, runner=runner),
+            {"image_id": PLATFORM_IMAGE_ID, "os": "linux", "architecture": "amd64", "repo_digests": []},
+        )
+
+    def test_prior_receipt_must_bind_exact_platform_and_all_four_cases(self):
+        raw = b"fixture receipt bytes"
+        cases = [{"case": name, "status": "passed", "cleanup": "verified_at_lane_teardown"} for name in ("retry", "cancellation", "replay", "identity")]
+        report = {
+            "core_commit": "5b5af3636cf490bf51a76e6e6f9109a6ef3c3a68",
+            "status": "passed",
+            "evidence_class": "offline_candidate",
+            "live_acceptance": "not_run",
+            "preflight": {"platform_commit": PLATFORM_COMMIT, "platform_lane_sha256": PLATFORM_LANE_SHA256, "platform_prepared_manifest_sha256": PLATFORM_PREPARED_SHA256},
+            "harness": {"status": "passed", "cleanup": "passed", "live_acceptance": "not_run", "core_temporal_contracts": {"status": "passed", "core_base_commit": "5b5af3636cf490bf51a76e6e6f9109a6ef3c3a68", "platform_commit": PLATFORM_COMMIT, "platform_prepared_manifest_sha256": PLATFORM_PREPARED_SHA256, "cases": cases}},
+        }
+        with mock.patch("tools.temporal_local_no_rebuild.PRIOR_LOCAL_RECEIPT_SHA256", sha256_bytes(raw)):
+            verify_prior_receipt(report, raw)
+            bad = json.loads(json.dumps(report))
+            bad["harness"]["core_temporal_contracts"]["platform_prepared_manifest_sha256"] = "0" * 64
+            with self.assertRaisesRegex(LocalNoRebuildError, "four clean"):
+                verify_prior_receipt(bad, raw)
+            with self.assertRaisesRegex(LocalNoRebuildError, "digest differs"):
+                verify_prior_receipt(report, raw + b"tampered")
+
+    def test_bad_preflight_never_calls_runtime(self):
+        runtime_calls = []
+
+        def bad_preflight():
+            raise LocalNoRebuildError("bad image pin")
+
+        with self.assertRaisesRegex(LocalNoRebuildError, "bad image pin"):
+            run_after_verified_preflight(bad_preflight, lambda _: runtime_calls.append("run"))
+        self.assertEqual(runtime_calls, [])
+
+    def test_daemon_or_headroom_mismatch_blocks_runtime_before_image_inspect(self):
+        runtime_calls = []
+        calls = []
+
+        def wrong_daemon(argv, **kwargs):
+            calls.append(argv)
+            if argv[:3] == ["docker", "context", "show"]:
+                return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+            return proc(argv, stdout="wrong-daemon|linux|x86_64|/var/lib/docker\n")
+
+        with self.assertRaisesRegex(LocalNoRebuildError, "daemon identity"):
+            run_after_verified_preflight(
+                lambda: verify_daemon(runner=wrong_daemon),
+                lambda _: runtime_calls.append("run"),
+            )
+        self.assertEqual(runtime_calls, [])
+        self.assertEqual(len(calls), 2)
+
+        def expected_daemon(argv, **kwargs):
+            if argv[:3] == ["docker", "context", "show"]:
+                return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+            return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+
+        with self.assertRaisesRegex(LocalNoRebuildError, "30 GiB reserve"):
+            run_after_verified_preflight(
+                lambda: verify_daemon(runner=expected_daemon, disk_usage=lambda _: SimpleNamespace(free=30 * 1024**3 - 1)),
+                lambda _: runtime_calls.append("run"),
+            )
+        self.assertEqual(runtime_calls, [])
+
+    def test_build_is_rejected_before_runner_and_recorded_as_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            observer = LocalDockerObserver(pathlib.Path(tmp) / "events.jsonl", runner=lambda argv, **kw: calls.append(argv))
+            try:
+                with self.assertRaisesRegex(LocalNoRebuildError, "forbidden"):
+                    observer.docker("build", "--network", "none")
+            finally:
+                observer.close_receipt()
+            self.assertEqual(calls, [])
+            events = [json.loads(line) for line in (pathlib.Path(tmp) / "events.jsonl").read_text().splitlines()]
+            self.assertEqual(events[-1]["status"], "rejected_before_execution")
+
+    def test_malformed_event_receipt_is_preserved_as_a_failed_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "events.jsonl"
+            path.write_text('{"type":"ok"}\nnot-json\n[]\n')
+            events = read_event_receipt(path)
+            self.assertEqual(events[0], {"type": "ok"})
+            self.assertEqual([event["type"] for event in events[1:]], ["receipt_parse_error", "receipt_parse_error"])
+            with self.assertRaises(LocalNoRebuildError):
+                validate_no_rebuild_events(events)
+
+    def test_foreign_temporal_lane_blocks_without_mutating_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def runner(argv, **kwargs):
+                calls.append(argv)
+                if argv[:3] == ["docker", "context", "show"]:
+                    return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+                if argv[:3] == ["docker", "info", "--format"]:
+                    return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+                if argv[:3] == ["docker", "ps", "-aq"]:
+                    return proc(argv, stdout="foreign-id\n")
+                if argv[:3] == ["docker", "inspect", "--format"]:
+                    return proc(argv, stdout="runspindle-temporal-root-owned\n")
+                raise AssertionError(f"unexpected Docker operation: {argv}")
+
+            observer = LocalDockerObserver(
+                pathlib.Path(tmp) / "events.jsonl", runner=runner,
+                disk_usage=lambda _: SimpleNamespace(free=40 * 1024**3),
+            )
+            try:
+                with self.assertRaisesRegex(LocalNoRebuildError, "another Temporal lane"):
+                    observer.docker("ps")
+            finally:
+                observer.close_receipt()
+            self.assertEqual(len(calls), 4)
+            self.assertFalse(any(argv[1] in ("rm", "stop", "kill") for argv in calls if len(argv) > 1))
+
+    def test_unknown_resource_is_never_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def runner(argv, **kwargs):
+                calls.append(argv)
+                if argv[:3] == ["docker", "info", "--format"]:
+                    return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+                if argv[:3] == ["docker", "context", "show"]:
+                    return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+                return proc(argv, returncode=1, stderr="Error: No such object: foreign-container\n")
+
+            observer = LocalDockerObserver(pathlib.Path(tmp) / "events.jsonl", runner=runner, disk_usage=lambda _: SimpleNamespace(free=40 * 1024**3))
+            try:
+                with self.assertRaisesRegex(LocalNoRebuildError, "not tracked by this run"):
+                    observer.docker("rm", "--force", "foreign-container")
+            finally:
+                observer.close_receipt()
+            self.assertNotIn(["docker", "rm", "--force", "foreign-container"], calls)
+
+    def test_replaced_volume_identity_is_never_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            def runner(argv, **kwargs):
+                calls.append(argv)
+                if argv[:3] == ["docker", "context", "show"]:
+                    return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+                if argv[:3] == ["docker", "info", "--format"]:
+                    return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+                if argv[:3] == ["docker", "volume", "inspect"]:
+                    return proc(argv, stdout=json.dumps([{"Name": "lane-db", "CreatedAt": "2099-01-01T00:00:00Z"}]))
+                raise AssertionError(f"unexpected Docker operation: {argv}")
+            observer = LocalDockerObserver(
+                pathlib.Path(tmp) / "events.jsonl", runner=runner,
+                disk_usage=lambda _: SimpleNamespace(free=40 * 1024**3),
+            )
+            observer.expected["volume"].add("lane-db")
+            observer.current_ids["volume"]["lane-db"] = "lane-db"
+            observer.volume_created_at["lane-db"] = "2026-12-09T00:00:00Z"
+            try:
+                with self.assertRaisesRegex(LocalNoRebuildError, "creation identity changed"):
+                    observer.docker("volume", "rm", "lane-db")
+            finally:
+                observer.close_receipt()
+            self.assertFalse(any(argv[:3] == ["docker", "volume", "rm"] for argv in calls))
+
+    def test_container_identity_and_bounds_are_required(self):
+        good = {
+            "Name": "/temporal-server",
+            "Id": "c" * 64,
+            "Image": PLATFORM_IMAGE_ID,
+            "Config": {"Image": PLATFORM_IMAGE_ID, "Labels": {"runspindle.synthetic": "true"}},
+            "State": {"Running": True},
+            "HostConfig": {
+                "ReadonlyRootfs": True,
+                "PortBindings": {},
+                "NetworkMode": "lane-net",
+                "Memory": 1024**3,
+                "NanoCpus": 2_000_000_000,
+                "PidsLimit": 256,
+                "SecurityOpt": ["no-new-privileges:true"],
+                "CapDrop": ["ALL"],
+            },
+            "NetworkSettings": {"Networks": {"lane-net": {}}},
+        }
+        receipt = verify_live_container(good, name="temporal-server", image_id=PLATFORM_IMAGE_ID, network="lane-net")
+        self.assertEqual(receipt["container_id"], "c" * 64)
+        bad = json.loads(json.dumps(good))
+        bad["Image"] = CORE_IMAGE_ID
+        with self.assertRaisesRegex(LocalNoRebuildError, "digest"):
+            verify_live_container(bad, name="temporal-server", image_id=PLATFORM_IMAGE_ID, network="lane-net")
+        bad = json.loads(json.dumps(good))
+        bad["HostConfig"]["PortBindings"] = {"7233/tcp": [{"HostPort": "7233"}]}
+        with self.assertRaisesRegex(LocalNoRebuildError, "port"):
+            verify_live_container(bad, name="temporal-server", image_id=PLATFORM_IMAGE_ID, network="lane-net")
+
+    def test_cleanup_requires_server_network_volume_clients_absent(self):
+        events = [{"type": "lane_identity", "server": "server-1"}]
+        for kind, name in (("container", "server-1"), ("container", "client-1"), ("network", "net-1"), ("volume", "vol-1")):
+            events.append({"type": "resource_created", "kind": kind, "name": name, "status": "identity_verified"})
+            events.append({"type": "cleanup_readback", "kind": kind, "name": name, "status": "verified_absent"})
+        receipt = validate_cleanup_events(events)
+        self.assertEqual(receipt["container"], ["client-1", "server-1"])
+
+    def test_cleanup_failure_or_wrong_server_check_cannot_pass(self):
+        events = [{"type": "lane_identity", "server": "server-1"}]
+        for kind, name in (("container", "server-1"), ("network", "net-1"), ("volume", "vol-1")):
+            events.extend([
+                {"type": "resource_created", "kind": kind, "name": name, "status": "identity_verified"},
+                {"type": "cleanup_readback", "kind": kind, "name": name, "status": "verified_absent"},
+            ])
+        bad = json.loads(json.dumps(events))
+        bad[2]["status"] = "still_present"
+        with self.assertRaisesRegex(LocalNoRebuildError, "failed"):
+            validate_cleanup_events(bad)
+        bad = [event for event in events if not (event["type"] == "lane_identity")]
+        bad.insert(0, {"type": "lane_identity", "server": "lane-prefix-not-server"})
+        with self.assertRaisesRegex(LocalNoRebuildError, "actual Temporal server"):
+            validate_cleanup_events(bad)
+
+    def test_complete_local_run_event_receipt_proves_no_build_and_exact_teardown(self):
+        server, worker, network, volume = "lane-server", "lane-worker", "lane-net", "lane-db"
+        server_receipt = {"port_bindings": [], "readonly_root": True, "memory_bytes": 1024**3, "nano_cpus": 2_000_000_000, "pids_limit": 256}
+        worker_receipt = dict(server_receipt)
+        events = [
+            {"type": "run_started", "status": "bounded_local_only"},
+            {"type": "preflight", "status": "passed_policy_qualification_not_claimed"},
+            {"type": "image_reuse", "image_id": PLATFORM_IMAGE_ID, "status": "verified_no_build"},
+            {"type": "lane_identity", "server": server},
+            *[ {"type": "create_intent", "kind": kind, "name": name, "status": "durable_before_operation"} for kind, name in (("container", server), ("container", worker), ("network", network), ("volume", volume)) ],
+            {"type": "resource_created", "kind": "container", "name": server, "image_id": PLATFORM_IMAGE_ID, "receipt": server_receipt, "status": "identity_verified"},
+            {"type": "resource_created", "kind": "container", "name": worker, "image_id": CORE_IMAGE_ID, "receipt": worker_receipt, "status": "identity_verified"},
+            {"type": "resource_created", "kind": "network", "name": network, "internal": True, "gateway_mode": "isolated", "status": "identity_verified"},
+            {"type": "resource_created", "kind": "volume", "name": volume, "status": "identity_verified"},
+        ]
+        for kind, name in (("container", server), ("container", worker), ("network", network), ("volume", volume)):
+            events.append({"type": "cleanup_readback", "kind": kind, "name": name, "status": "verified_absent"})
+        events.append({"type": "cleanup_summary", "status": "passed"})
+        receipt = validate_no_rebuild_events(events)
+        self.assertEqual(receipt["network"], [network])
+        with self.assertRaisesRegex(LocalNoRebuildError, "cleanup summary"):
+            validate_no_rebuild_events(events[:-1])
+        bad = events + [{"type": "forbidden_operation", "operation": "build", "status": "rejected_before_execution"}]
+        with self.assertRaisesRegex(LocalNoRebuildError, "forbidden"):
+            validate_no_rebuild_events(bad)
+
+    def test_expired_deadline_blocks_observer_before_any_runner_call(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            observer = LocalDockerObserver(
+                pathlib.Path(tmp) / "events.jsonl",
+                runner=lambda argv, **kwargs: calls.append(argv),
+                deadline_monotonic=0.0,
+            )
+            try:
+                with self.assertRaisesRegex(LocalNoRebuildError, "deadline expired"):
+                    observer.docker("ps")
+            finally:
+                observer.close_receipt()
+        self.assertEqual(calls, [])
+
+    def test_candidate_must_be_a_direct_child_of_exact_reviewed_head(self):
+        def accepted(argv, **kwargs):
+            output = "candidate-sha\n" if argv[-2:] == ["rev-parse", "HEAD"] else CORE_BASE + "\n"
+            return proc(argv, stdout=output)
+        self.assertEqual(verify_core_candidate_parent(pathlib.Path("."), runner=accepted), "candidate-sha")
+        def wrong_parent(argv, **kwargs):
+            output = "candidate-sha\n" if argv[-2:] == ["rev-parse", "HEAD"] else "15f4837eba5748105364e84f8d3a898774d1232e\n"
+            return proc(argv, stdout=output)
+        with self.assertRaisesRegex(LocalNoRebuildError, "exact approved"):
+            verify_core_candidate_parent(pathlib.Path("."), runner=wrong_parent)
+
+    def test_real_candidate_entrypoint_supervises_positive_timeout_cleanup_and_final_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("positive", "timeout", "stubborn"):
+                marker = pathlib.Path(tmp) / f"{mode}.receipt"
+                result = subprocess.run(
+                    [sys.executable, "tools/orchestration_candidate.py", "--fixture-supervisor", mode, "--fixture-marker", str(marker)],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertEqual(receipt["observed"]["status"], receipt["expected"])
+                if mode == "timeout":
+                    self.assertEqual(receipt["cleanup_receipt"], "cleanup-receipt")
+                if mode == "stubborn":
+                    self.assertEqual(receipt["observed"]["final_fallback"], "SIGKILL")
+
+    def test_local_static_runtime_manifest_validation_never_invokes_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "source"
+            prepared = pathlib.Path(tmp) / "prepared"
+            root.mkdir()
+            prepared.mkdir()
+            for relative, content in {
+                "Cargo.toml": "[package]\nname='fixture'\n",
+                "Cargo.lock": "version = 3\n",
+                "temporal/toolchain.json": "{}\n",
+                "src/main.rs": "fn main() {}\n",
+                "docs/runtime-dependencies.json": "{}\n",
+            }.items():
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+            source_hashes = {
+                relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+                for relative in ("Cargo.toml", "Cargo.lock", "temporal/toolchain.json", "src/main.rs")
+            }
+            declared = {"image_id": "sha256:" + "1" * 64, "binary_sha256": "2" * 64,
+                        "source_hashes": source_hashes,
+                        "dependency_inventory_sha256": hashlib.sha256((root / "docs/runtime-dependencies.json").read_bytes()).hexdigest()}
+            manifest_path = pathlib.Path(tmp) / "candidate.json"
+            manifest_path.write_text(json.dumps(declared))
+            (prepared / "manifest.json").write_text(json.dumps(declared))
+            def forbidden_runner(*args, **kwargs):
+                raise AssertionError("static local validation must not invoke Docker or another process")
+            validated = validate_runtime_artifact(
+                root, prepared, candidate_manifest=manifest_path,
+                runner=forbidden_runner, inspect_image=False, inspect_binary=False,
+            )
+            self.assertEqual(validated, declared)
+
+    def test_timed_out_create_is_custodied_and_reconciled_without_retry(self):
+        for kind in ("container", "network", "volume"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                name = {"container": "lane-server", "network": "lane-net", "volume": "lane-db"}[kind]
+                calls = []
+                observer = None
+                def runner(argv, **kwargs):
+                    calls.append(argv)
+                    create_cmd = len(argv) > 1 and (argv[1] == "run" or argv[1:3] in (["network", "create"], ["volume", "create"]))
+                    if create_cmd and name in argv:
+                        lines = pathlib.Path(tmp, "events.jsonl").read_text().splitlines()
+                        self.assertTrue(any(json.loads(line).get("type") == "create_intent" for line in lines))
+                        self.assertTrue(any(str(arg).startswith("runspindle.local_owner=") for arg in argv))
+                        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+                    if argv[:3] == ["docker", "context", "show"]:
+                        return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+                    if argv[:3] == ["docker", "info", "--format"]:
+                        return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+                    if argv[:3] == ["docker", "ps", "-aq"]:
+                        return proc(argv)
+                    raise AssertionError(f"unexpected command {argv}")
+                observer = LocalDockerObserver(
+                    pathlib.Path(tmp) / "events.jsonl", runner=runner,
+                    disk_usage=lambda _: SimpleNamespace(free=40 * 1024**3),
+                )
+                observer.track_lane(network="lane-net", volume="lane-db", server="lane-server")
+                image = PLATFORM_IMAGE_ID if kind == "container" else None
+                if kind == "container":
+                    command = ("run", "--pull", "never", "--name", name, "--network", "lane-net", "--detach", PLATFORM_IMAGE_ID)
+                elif kind == "network":
+                    command = ("network", "create", "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "--label", "runspindle.synthetic=true", name)
+                else:
+                    command = ("volume", "create", "--label", "runspindle.synthetic=true", name)
+                observer._inspect = lambda observed_kind, observed_name: (1, None)
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        observer.docker(*command)
+                finally:
+                    observer.close_receipt()
+                events = [json.loads(line) for line in pathlib.Path(tmp, "events.jsonl").read_text().splitlines()]
+                self.assertEqual(sum(row.get("type") == "create_intent" for row in events), 1)
+                self.assertEqual(sum(row.get("type") == "create_reconciliation" for row in events), 1)
+                self.assertLess(next(i for i, row in enumerate(events) if row.get("type") == "create_intent"), next(i for i, row in enumerate(events) if row.get("type") == "docker_operation" and row.get("status") == "timeout"))
+                self.assertEqual(sum(("run" in c or "create" in c) for c in calls), 1)
+
+    def test_interrupted_create_is_reconciled_and_never_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            creates = []
+            def runner(argv, **kwargs):
+                if len(argv) > 1 and argv[1] == "run":
+                    creates.append(argv)
+                    raise KeyboardInterrupt()
+                if argv[:3] == ["docker", "context", "show"]:
+                    return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+                if argv[:3] == ["docker", "info", "--format"]:
+                    return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+                if argv[:3] == ["docker", "ps", "-aq"]:
+                    return proc(argv)
+                raise AssertionError(f"unexpected command {argv}")
+            observer = LocalDockerObserver(pathlib.Path(tmp) / "events.jsonl", runner=runner, disk_usage=lambda _: SimpleNamespace(free=40 * 1024**3))
+            observer.track_lane(network="lane-net", volume="lane-db", server="lane-server")
+            observer._inspect = lambda *_: (1, None)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    observer.docker("run", "--pull", "never", "--name", "lane-server", "--network", "lane-net", "--detach", PLATFORM_IMAGE_ID)
+            finally:
+                observer.close_receipt()
+            self.assertEqual(len(creates), 1)
+            events = [json.loads(line) for line in pathlib.Path(tmp, "events.jsonl").read_text().splitlines()]
+            self.assertIn("interrupted_reply_unknown", [row.get("status") for row in events if row.get("type") == "create_result"])
+            self.assertIn("confirmed_absent_no_retry", [row.get("status") for row in events if row.get("type") == "create_reconciliation"])
+
+    def test_partial_create_reconciles_only_exact_run_labeled_identity(self):
+        for kind in ("container", "network", "volume"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                name = {"container": "lane-server", "network": "lane-net", "volume": "lane-db"}[kind]
+                create_calls = []
+                def runner(argv, **kwargs):
+                    if len(argv) > 1 and (argv[1] == "run" or argv[1:3] in (["network", "create"], ["volume", "create"])):
+                        create_calls.append(argv)
+                        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+                    if argv[:3] == ["docker", "context", "show"]:
+                        return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+                    if argv[:3] == ["docker", "info", "--format"]:
+                        return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+                    if argv[:3] == ["docker", "ps", "-aq"]:
+                        return proc(argv)
+                    raise AssertionError(f"unexpected command {argv}")
+                observer = LocalDockerObserver(
+                    pathlib.Path(tmp) / "events.jsonl", runner=runner,
+                    disk_usage=lambda _: SimpleNamespace(free=40 * 1024**3),
+                )
+                observer.track_lane(network="lane-net", volume="lane-db", server="lane-server")
+                token_labels = {"runspindle.synthetic": "true", "runspindle.local_run": observer.run_id, "runspindle.local_owner": observer.owner_token}
+                identity = "a" * 64
+                if kind == "container":
+                    inspected = {"Name": "/lane-server", "Id": identity, "Image": PLATFORM_IMAGE_ID, "Config": {"Image": PLATFORM_IMAGE_ID, "Labels": token_labels}, "State": {"Running": True}, "HostConfig": {"ReadonlyRootfs": True, "PortBindings": {}, "NetworkMode": "lane-net", "Memory": 1024**3, "NanoCpus": 2_000_000_000, "PidsLimit": 256, "SecurityOpt": ["no-new-privileges:true"], "CapDrop": ["ALL"]}, "NetworkSettings": {"Networks": {"lane-net": {}}}}
+                    image = PLATFORM_IMAGE_ID
+                elif kind == "network":
+                    inspected = {"Name": name, "Id": identity, "Internal": True, "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}, "Labels": token_labels}
+                    image = None
+                else:
+                    inspected = {"Name": name, "CreatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 5)), "Labels": token_labels}
+                    image = None
+                inspect_count = 0
+                def inspect_resource(observed_kind, observed_name):
+                    nonlocal inspect_count
+                    inspect_count += 1
+                    return (1, None) if inspect_count == 1 else (0, inspected)
+                observer._inspect = inspect_resource
+                if kind == "container":
+                    command = ("run", "--pull", "never", "--name", name, "--network", "lane-net", "--detach", PLATFORM_IMAGE_ID)
+                elif kind == "network":
+                    command = ("network", "create", "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "--label", "runspindle.synthetic=true", name)
+                else:
+                    command = ("volume", "create", "--label", "runspindle.synthetic=true", name)
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        observer.docker(*command)
+                finally:
+                    observer.close_receipt()
+                self.assertEqual(len(create_calls), 1, "an uncertain operation must never be retried")
+                self.assertEqual(observer.current_ids[kind][name], name if kind == "volume" else identity)
+                events = [json.loads(line) for line in pathlib.Path(tmp, "events.jsonl").read_text().splitlines()]
+                self.assertIn("exact_owned_identity_confirmed_no_retry", [row.get("status") for row in events if row.get("type") == "create_reconciliation"])
+                self.assertTrue(any(row.get("type") == "resource_created" and row.get("status") == "identity_verified" for row in events))
+
+    def test_foreign_identity_after_unknown_create_is_not_registered_or_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            create_calls = []
+            def runner(argv, **kwargs):
+                if len(argv) > 1 and argv[1] == "run":
+                    create_calls.append(argv)
+                    raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+                if argv[:3] == ["docker", "context", "show"]:
+                    return proc(argv, stdout=EXPECTED_CONTEXT + "\n")
+                if argv[:3] == ["docker", "info", "--format"]:
+                    return proc(argv, stdout=f"{EXPECTED_DAEMON_ID}|linux|x86_64|/var/lib/docker\n")
+                if argv[:3] == ["docker", "ps", "-aq"]:
+                    return proc(argv)
+                raise AssertionError(f"unexpected command {argv}")
+            observer = LocalDockerObserver(pathlib.Path(tmp) / "events.jsonl", runner=runner, disk_usage=lambda _: SimpleNamespace(free=40 * 1024**3))
+            observer.track_lane(network="lane-net", volume="lane-db", server="lane-server")
+            foreign = {"Name": "/lane-server", "Id": "b" * 64, "Image": PLATFORM_IMAGE_ID, "Config": {"Image": PLATFORM_IMAGE_ID, "Labels": {"runspindle.synthetic": "true", "runspindle.local_run": "other", "runspindle.local_owner": "other"}}, "State": {"Running": True}, "HostConfig": {"ReadonlyRootfs": True, "PortBindings": {}, "NetworkMode": "lane-net", "Memory": 1024**3, "NanoCpus": 2_000_000_000, "PidsLimit": 256, "SecurityOpt": ["no-new-privileges:true"], "CapDrop": ["ALL"]}, "NetworkSettings": {"Networks": {"lane-net": {}}}}
+            count = 0
+            def inspect_resource(*_):
+                nonlocal count
+                count += 1
+                return (1, None) if count == 1 else (0, foreign)
+            observer._inspect = inspect_resource
+            try:
+                with self.assertRaisesRegex(LocalNoRebuildError, "foreign or unowned"):
+                    observer.docker("run", "--pull", "never", "--name", "lane-server", "--network", "lane-net", "--detach", PLATFORM_IMAGE_ID)
+            finally:
+                observer.close_receipt()
+            self.assertEqual(len(create_calls), 1)
+            self.assertNotIn("lane-server", observer.current_ids["container"])
+            self.assertFalse(any("rm" in call for call in create_calls))
+
+
+if __name__ == "__main__":
+    unittest.main()
