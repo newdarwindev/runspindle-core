@@ -12,15 +12,17 @@ import json
 import os
 import pathlib
 import re
+import signal
 import shutil
 import subprocess
 import tarfile
 import time
+import uuid
 from datetime import datetime
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Callable, Iterable
 
-CORE_BASE = "15f4837eba5748105364e84f8d3a898774d1232e"
+CORE_BASE = "0ba8731525ded8680df6051f92ed916baa24d536"
 PLATFORM_COMMIT = "da937c5b08ac8c310d226b432c5c46f673699739"
 PLATFORM_LANE_SHA256 = "f8c2a6f698282fb1376f8fba236024d2140161bacb277d8849b45d2fa8d86cfb"
 PLATFORM_PINS_SHA256 = "8318dcd9ecd49755203d45caf3b8b444b01b0f8358fc292be9a61ecb8519772e"
@@ -34,6 +36,9 @@ EXPECTED_DAEMON_ID = "e40a2735-7c93-4142-b3ab-1784b819cb9e"
 EXPECTED_DOCKER_ROOT = "/var/lib/docker"
 MIN_ROOT_FREE_BYTES = 30 * 1024**3
 RUN_DEADLINE_SECONDS = 600
+CLEANUP_BUDGET_SECONDS = 90
+CLEANUP_GRACE_SECONDS = CLEANUP_BUDGET_SECONDS + 5
+CLEANUP_FINAL_WAIT_SECONDS = 3
 CLI_VERSION = "temporal version 1.10.0 (Server 1.32.2, UI 2.56.1)"
 CLI_ARCHIVE_SHA256 = "521f461f3d108902763bb71e85cd0fd382dc9357b59604ae03da6ae734d16890"
 CLI_BINARY_SHA256 = "6968c86c97d91d4b49e19c0c9b0842bfb5eb2d356f22b989006d1e09164eab5b"
@@ -54,6 +59,84 @@ RUN_BOOLEAN_FLAGS = {"--detach", "--read-only"}
 
 class LocalNoRebuildError(RuntimeError):
     """A local no-rebuild prerequisite or readback failed closed."""
+
+
+def remaining_seconds(deadline: float, *, cleanup: bool = False) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 and not cleanup:
+        raise LocalNoRebuildError("shared local fixture deadline expired")
+    return max(0.05, remaining)
+
+
+def supervise_process_group(
+    command: list[str],
+    *,
+    deadline: float,
+    cleanup_grace: float = CLEANUP_GRACE_SECONDS,
+    final_wait: float = CLEANUP_FINAL_WAIT_SECONDS,
+    popen_factory: Callable[..., Any] = subprocess.Popen,
+    event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Run one owned child group; timeout/cancellation always return failure."""
+    remaining = remaining_seconds(deadline)
+    child = popen_factory(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    result: dict[str, Any] = {"pid": child.pid, "status": "unknown"}
+    def record(row: dict[str, Any]) -> None:
+        if event is not None:
+            event(row)
+    try:
+        child.wait(timeout=remaining)
+        result.update(status="completed", returncode=child.returncode)
+        return result
+    except subprocess.TimeoutExpired:
+        result["status"] = "deadline_expired"
+        record({"type": "supervisor", "status": "deadline_expired", "pid": child.pid})
+    except BaseException as exc:
+        result["status"] = "interrupted"
+        result["interrupt_type"] = type(exc).__name__
+        record({"type": "supervisor", "status": "interrupted", "pid": child.pid, "interrupt_type": type(exc).__name__})
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        result["graceful_signal"] = "SIGTERM"
+    except ProcessLookupError:
+        pass
+    except OSError:
+        result["graceful_signal"] = "unavailable"
+    try:
+        child.wait(timeout=max(0.05, cleanup_grace))
+        result["cleanup_opportunity"] = "child_exited_after_SIGTERM"
+        result["returncode"] = child.returncode
+        record({"type": "supervisor", "status": result["cleanup_opportunity"], "pid": child.pid})
+        return result
+    except subprocess.TimeoutExpired:
+        result["cleanup_opportunity"] = "grace_expired"
+    except BaseException as exc:
+        result["cleanup_opportunity"] = "wait_interrupted"
+        result["wait_interrupt_type"] = type(exc).__name__
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+        result["final_fallback"] = "SIGKILL"
+    except ProcessLookupError:
+        result["final_fallback"] = "already_exited"
+    except OSError:
+        result["final_fallback"] = "signal_failed"
+    try:
+        child.wait(timeout=max(0.05, final_wait))
+        result["reaped"] = child.returncode is not None
+        result["returncode"] = child.returncode
+    except (subprocess.TimeoutExpired, BaseException) as exc:
+        result["reaped"] = False
+        result["final_wait_error"] = type(exc).__name__
+    result["status"] = "failed_cleanup_fallback"
+    record({"type": "supervisor", "status": result["status"], "pid": child.pid, "reaped": result["reaped"]})
+    return result
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -326,12 +409,20 @@ class LocalDockerObserver:
         runner: Callable[..., Any] = subprocess.run,
         disk_usage: Callable[[str], Any] = shutil.disk_usage,
         deadline_seconds: int = RUN_DEADLINE_SECONDS,
+        deadline_monotonic: float | None = None,
+        cleanup_budget_seconds: int = CLEANUP_BUDGET_SECONDS,
+        run_id: str | None = None,
     ) -> None:
         self.event_path = event_path
-        self.runner = runner
+        self._base_runner = runner
+        self.runner = self._run_with_deadline
         self.disk_usage = disk_usage
-        self.deadline = time.monotonic() + deadline_seconds
+        self.deadline = deadline_monotonic if deadline_monotonic is not None else time.monotonic() + deadline_seconds
+        self.cleanup_budget_seconds = cleanup_budget_seconds
+        self.cleanup_deadline: float | None = None
         self.started_wall = time.time()
+        self.run_id = run_id or uuid.uuid4().hex
+        self.owner_token = uuid.uuid4().hex
         self.file = event_path.open("x", encoding="utf-8")
         os.chmod(event_path, 0o600)
         self.resources: dict[str, dict[str, set[str]]] = {
@@ -349,8 +440,25 @@ class LocalDockerObserver:
             "container": set(), "network": set(), "volume": set()
         }
         self.volume_created_at: dict[str, str] = {}
+        self.confirmed_absent: dict[str, set[str]] = {"container": set(), "network": set(), "volume": set()}
         self.expected_network: str | None = None
-        self._write({"type": "run_started", "status": "bounded_local_only"})
+        self._write({"type": "run_started", "run_id": self.run_id, "owner_token_sha256": sha256_bytes(self.owner_token.encode()), "deadline_monotonic": self.deadline, "status": "bounded_local_only"})
+
+    def _run_with_deadline(self, argv: list[str], **kwargs: Any) -> Any:
+        requested = float(kwargs.get("timeout", 30))
+        if self.cleanup_deadline is not None:
+            remaining = self.cleanup_deadline - time.monotonic()
+            if remaining <= 0:
+                raise LocalNoRebuildError("bounded cleanup deadline expired")
+        else:
+            remaining = remaining_seconds(self.deadline)
+        kwargs["timeout"] = max(0.05, min(requested, remaining))
+        return self._base_runner(argv, **kwargs)
+
+    def begin_cleanup(self) -> None:
+        if self.cleanup_deadline is None:
+            self.cleanup_deadline = time.monotonic() + self.cleanup_budget_seconds
+            self._write({"type": "cleanup_started", "budget_seconds": self.cleanup_budget_seconds})
 
     def track_lane(self, *, network: str, volume: str, server: str) -> None:
         self.expected_network = network
@@ -370,6 +478,8 @@ class LocalDockerObserver:
             self.file.close()
 
     def _safety(self, *, cleanup: bool = False) -> dict[str, Any]:
+        if cleanup:
+            self.begin_cleanup()
         identity = read_daemon_identity(runner=self.runner)
         if (
             identity["context"] != EXPECTED_CONTEXT
@@ -380,8 +490,8 @@ class LocalDockerObserver:
             != pathlib.Path(EXPECTED_DOCKER_ROOT).resolve(strict=True)
         ):
             raise LocalNoRebuildError("Docker daemon identity changed during the local run")
-        if not cleanup and time.monotonic() > self.deadline:
-            raise LocalNoRebuildError("local fixture exceeded its 10 minute deadline")
+        if not cleanup:
+            remaining_seconds(self.deadline)
         root_free = self.disk_usage(identity["docker_root"]).free
         host_free = self.disk_usage("/").free
         if not cleanup and min(root_free, host_free) < MIN_ROOT_FREE_BYTES:
@@ -455,9 +565,17 @@ class LocalDockerObserver:
             return argv
         pinned: list[str] = []
         for target in targets:
+            if target in self.confirmed_absent[kind]:
+                continue
             expected_id = self.current_ids[kind].get(target)
             if expected_id is None:
-                raise LocalNoRebuildError("refusing cleanup of a resource not created by this run")
+                if target not in self.expected[kind]:
+                    raise LocalNoRebuildError("refusing cleanup of a resource not tracked by this run")
+                code, observed = self._inspect(kind, target)
+                if code == 0 or observed is not None:
+                    raise LocalNoRebuildError("refusing cleanup of a resource without a run-owned identity")
+                self.confirmed_absent[kind].add(target)
+                continue
             code, observed = self._inspect(kind, target)
             if code != 0:
                 # A prior exact-ID removal may have succeeded despite a lost reply.
@@ -470,7 +588,11 @@ class LocalDockerObserver:
                 raise LocalNoRebuildError("volume creation identity changed; refusing cleanup")
             pinned.append(expected_id if kind != "volume" else target)
         if argv[0] == "rm":
+            if not pinned:
+                return ("__verified_absent_noop__",)
             return ("rm", *[arg for arg in argv[1:] if arg.startswith("-")], *pinned)
+        if not pinned:
+            return ("__verified_absent_noop__",)
         return (argv[0], "rm", *[arg for arg in argv[2:] if arg.startswith("-")], *pinned)
 
     def docker(self, *args: object, timeout: float = 30, check: bool = True) -> Any:
@@ -484,8 +606,8 @@ class LocalDockerObserver:
         ):
             self._write({"type": "forbidden_operation", "operation": command, "status": "rejected_before_execution"})
             raise LocalNoRebuildError("image build/pull/load/tag/prune operations are forbidden in local no-rebuild mode")
-        cleanup = command in ("rm",) or (command in ("network", "volume") and len(argv) > 1 and argv[1] == "rm")
-        safety = self._safety(cleanup=cleanup or command in ("inspect", "image"))
+        cleanup = command == "rm" or (command in ("network", "volume") and len(argv) > 1 and argv[1] == "rm")
+        safety = self._safety(cleanup=cleanup)
         kind, name, image_id = self._resource_target(argv)
         if kind in self.expected and name and command in ("run", "create", "network", "volume"):
             if command in ("run", "create") or (command in ("network", "volume") and len(argv) > 1 and argv[1] == "create"):
@@ -497,6 +619,10 @@ class LocalDockerObserver:
             parsed_image = self._parse_run_image(argv)
             if parsed_image not in (PLATFORM_IMAGE_ID, CORE_IMAGE_ID):
                 raise LocalNoRebuildError("container launch did not use an exact pinned image ID")
+        create_operation = command in ("run", "create") or (command in ("network", "volume") and len(argv) > 1 and argv[1] == "create")
+        if create_operation and kind in self.resources and name:
+            self._write({"type": "create_intent", "kind": kind, "name": name, "run_id": self.run_id, "owner_token_sha256": sha256_bytes(self.owner_token.encode()), "image_id": image_id, "status": "durable_before_operation"})
+            argv = self._add_custody_labels(argv, command)
         self._write({
             "type": "docker_operation",
             "operation": ".".join(argv[:2]) if command in ("network", "volume", "image") else command,
@@ -506,11 +632,28 @@ class LocalDockerObserver:
             "status": "requested",
         })
         executed_argv = self._pin_remove_targets(argv) if cleanup else argv
-        if not cleanup:
-            timeout = min(timeout, max(0.1, self.deadline - time.monotonic()))
         try:
-            result = self.runner(["docker", *executed_argv], capture_output=True, text=True, timeout=timeout, check=False)
+            if executed_argv == ("__verified_absent_noop__",):
+                result = subprocess.CompletedProcess(["docker", *argv], 0, "", "")
+                self._write({"type": "cleanup_noop", "kind": kind, "name": name, "status": "previously_confirmed_absent_no_command"})
+            else:
+                result = self.runner(["docker", *executed_argv], capture_output=True, text=True, timeout=timeout, check=False)
+        except KeyboardInterrupt:
+            if create_operation and kind in self.resources and name:
+                self._write({"type": "create_result", "kind": kind, "name": name, "status": "interrupted_reply_unknown"})
+                self._reconcile_unknown_create(kind, name, image_id)
+            self._write({"type": "docker_operation", "operation": command, "kind": kind, "name": name, "status": "interrupted"})
+            raise
+        except subprocess.TimeoutExpired:
+            if create_operation and kind in self.resources and name:
+                self._write({"type": "create_result", "kind": kind, "name": name, "status": "reply_timeout_unknown"})
+                self._reconcile_unknown_create(kind, name, image_id)
+            self._write({"type": "docker_operation", "operation": command, "kind": kind, "name": name, "status": "timeout"})
+            raise
         except (OSError, subprocess.SubprocessError) as exc:
+            if create_operation and kind in self.resources and name:
+                self._write({"type": "create_result", "kind": kind, "name": name, "status": "reply_unknown"})
+                self._reconcile_unknown_create(kind, name, image_id)
             self._write({"type": "docker_operation", "operation": command, "kind": kind, "name": name, "status": "error", "error_type": type(exc).__name__})
             raise
         self._write({
@@ -522,15 +665,60 @@ class LocalDockerObserver:
             "status": "completed" if result.returncode == 0 else "failed",
             "returncode": result.returncode,
         })
-        if result.returncode == 0 and kind in self.resources and name and command in ("run", "create", "network", "volume"):
+        if result.returncode and create_operation and kind in self.resources and name:
+            self._write({"type": "create_result", "kind": kind, "name": name, "status": "nonzero_reply_unknown"})
+            self._reconcile_unknown_create(kind, name, image_id)
+        if result.returncode == 0 and kind in self.resources and name and create_operation:
             self.created[kind].add(name)
             self._capture_created(kind, name, expected_image=image_id, reported_identity=result.stdout.strip())
-        after = self._safety(cleanup=cleanup or command in ("inspect", "image"))
+        after = self._safety(cleanup=cleanup)
         if safety["daemon_id"] != after["daemon_id"]:
             raise LocalNoRebuildError("Docker daemon changed during an operation")
         if check and result.returncode:
             raise subprocess.CalledProcessError(result.returncode, ["docker", *argv])
         return result
+
+    def _add_custody_labels(self, argv: tuple[str, ...], command: str) -> tuple[str, ...]:
+        labels = ("--label", f"runspindle.local_run={self.run_id}", "--label", f"runspindle.local_owner={self.owner_token}")
+        if command == "run":
+            image = self._parse_run_image(argv)
+            index = argv.index(image)
+            return (*argv[:index], *labels, *argv[index:])
+        if len(argv) < 3:
+            raise LocalNoRebuildError("resource creation command is incomplete")
+        return (*argv[:-1], *labels, argv[-1])
+
+    def _reconcile_unknown_create(self, kind: str, name: str, image_id: str | None) -> None:
+        try:
+            daemon = read_daemon_identity(runner=self.runner)
+            if daemon["context"] != EXPECTED_CONTEXT or daemon["daemon_id"] != EXPECTED_DAEMON_ID:
+                raise LocalNoRebuildError("daemon identity changed during uncertain create")
+            rc, value = self._inspect(kind, name)
+            if rc or value is None:
+                self.confirmed_absent[kind].add(name)
+                self.expected[kind].discard(name)
+                self._write({"type": "create_reconciliation", "kind": kind, "name": name, "status": "confirmed_absent_no_retry"})
+                return
+            if kind == "container":
+                labels = (value.get("Config") or {}).get("Labels") or {}
+            else:
+                labels = value.get("Labels") or {}
+            if labels.get("runspindle.local_run") != self.run_id or labels.get("runspindle.local_owner") != self.owner_token:
+                self._write({"type": "create_reconciliation", "kind": kind, "name": name, "status": "foreign_or_unknown_identity_left_untouched"})
+                raise LocalNoRebuildError("uncertain create resolved to a foreign or unowned identity")
+            if kind == "container":
+                identity = value.get("Id", "")
+            elif kind == "network":
+                identity = value.get("Id", "")
+            else:
+                identity = value.get("Name", "")
+            if not identity:
+                raise LocalNoRebuildError("uncertain create identity was incomplete")
+            self._capture_created(kind, name, expected_image=image_id, reported_identity=identity)
+            self._write({"type": "create_reconciliation", "kind": kind, "name": name, "resource_id": identity, "status": "exact_owned_identity_confirmed_no_retry"})
+        except LocalNoRebuildError:
+            self._write({"type": "create_reconciliation", "kind": kind, "name": name, "status": "identity_unknown_left_untouched"})
+            raise
 
     @staticmethod
     def _parse_run_image(argv: tuple[str, ...]) -> str:
@@ -575,6 +763,9 @@ class LocalDockerObserver:
             actual_image = value.get("Image")
             if actual_image != expected_image or value.get("Config", {}).get("Image") != expected_image:
                 raise LocalNoRebuildError("created container config digest differs from its pinned image")
+            labels = (value.get("Config") or {}).get("Labels") or {}
+            if labels.get("runspindle.local_run") != self.run_id or labels.get("runspindle.local_owner") != self.owner_token:
+                raise LocalNoRebuildError("created container lacks this run's custody labels")
             resource_id = value.get("Id")
             network = (value.get("HostConfig") or {}).get("NetworkMode")
             if not isinstance(resource_id, str) or not resource_id or not isinstance(network, str):
@@ -609,7 +800,8 @@ class LocalDockerObserver:
             self._write({"type": "resource_created", "kind": kind, "name": name, "resource_id": resource_id, "image_id": expected_image, "receipt": receipt, "status": "identity_verified"})
         elif kind == "network":
             options = value.get("Options") or {}
-            if name != self.expected_network or value.get("Name") != name or value.get("Internal") is not True or options.get("com.docker.network.bridge.gateway_mode_ipv4") != "isolated" or (value.get("Labels") or {}).get("runspindle.synthetic") != "true":
+            labels = value.get("Labels") or {}
+            if name != self.expected_network or value.get("Name") != name or value.get("Internal") is not True or options.get("com.docker.network.bridge.gateway_mode_ipv4") != "isolated" or labels.get("runspindle.synthetic") != "true" or labels.get("runspindle.local_run") != self.run_id or labels.get("runspindle.local_owner") != self.owner_token:
                 raise LocalNoRebuildError("run-owned network is not the expected internal isolated network")
             resource_id = value.get("Id")
             if not isinstance(resource_id, str) or not resource_id:
@@ -620,7 +812,8 @@ class LocalDockerObserver:
             self.current_ids[kind][name] = str(resource_id)
             self._write({"type": "resource_created", "kind": kind, "name": name, "resource_id": resource_id, "status": "identity_verified", "internal": True, "gateway_mode": "isolated"})
         else:
-            if value.get("Name") != name or (value.get("Labels") or {}).get("runspindle.synthetic") != "true":
+            labels = value.get("Labels") or {}
+            if value.get("Name") != name or labels.get("runspindle.synthetic") != "true" or labels.get("runspindle.local_run") != self.run_id or labels.get("runspindle.local_owner") != self.owner_token:
                 raise LocalNoRebuildError("run-owned volume identity/label differs")
             created_at = value.get("CreatedAt")
             try:
@@ -747,6 +940,15 @@ def validate_cleanup_events(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
 
 def validate_no_rebuild_events(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     rows = list(events)
+    if any(row.get("type") == "create_reconciliation" for row in rows):
+        raise LocalNoRebuildError("uncertain create was reconciled; a timed-out attempt cannot be a passing run")
+    intents = Counter((row.get("kind"), row.get("name")) for row in rows if row.get("type") == "create_intent" and row.get("status") == "durable_before_operation")
+    created_counts = Counter((row.get("kind"), row.get("name")) for row in rows if row.get("type") == "resource_created" and row.get("status") == "identity_verified")
+    if not intents or intents != created_counts:
+        raise LocalNoRebuildError("durable create custody intents do not match independently verified resources")
+    summaries = [row for row in rows if row.get("type") == "cleanup_summary"]
+    if len(summaries) != 1 or summaries[0].get("status") != "passed":
+        raise LocalNoRebuildError("bounded cleanup summary is missing or failed")
     if any(row.get("type") == "forbidden_operation" for row in rows):
         raise LocalNoRebuildError("event receipt records a forbidden build/pull/load/tag/prune operation")
     if not any(row.get("type") == "run_started" and row.get("status") == "bounded_local_only" for row in rows):
@@ -809,5 +1011,5 @@ def verify_core_candidate_parent(
     head = _run_readonly(["git", "-C", str(repository), "rev-parse", "HEAD"], runner=runner)
     parents = _run_readonly(["git", "-C", str(repository), "show", "-s", "--format=%P", "HEAD"], runner=runner)
     if head.returncode or parents.returncode or parents.stdout.split() != [CORE_BASE]:
-        raise LocalNoRebuildError("local no-rebuild mode requires a tested source commit directly based on Core #95 head")
+        raise LocalNoRebuildError("local no-rebuild mode requires a source commit directly based on the exact approved Core #95 candidate head")
     return head.stdout.strip()

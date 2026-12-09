@@ -60,6 +60,7 @@ def test(platform, platform_prepared, core_prepared, candidate_manifest=None, bu
             def close(self):
                 if self._local_cleanup_finished:
                     return
+                local_observer.begin_cleanup()
                 error = None
                 try:
                     super().close()
@@ -78,7 +79,13 @@ def test(platform, platform_prepared, core_prepared, candidate_manifest=None, bu
         lane_module.Lane = LocalNoRebuildLane
         lane_module.docker = local_observer.docker
         lane_module.build_verified_image = reuse_only_verified_image
-    manifest=validate(ROOT,core_prepared,candidate_manifest=candidate_manifest)
+    manifest=validate(
+        ROOT,
+        core_prepared,
+        candidate_manifest=candidate_manifest,
+        inspect_image=local_observer is None,
+        inspect_binary=local_observer is None,
+    )
     archive_path=pathlib.Path(builder_archive).resolve(strict=True) if builder_archive else None
     archive_receipt=None
     if archive_path is not None:
@@ -345,6 +352,8 @@ if __name__=='__main__':
     p.add_argument('--local-no-rebuild', action='store_true', help='local-only; reuse one exact prepared amd64 Temporal image ID without build/pull/load')
     p.add_argument('--local-event-receipt', type=pathlib.Path, help='new exclusive credential-free Docker lifecycle receipt for local no-rebuild mode')
     p.add_argument('--prior-local-receipt', type=pathlib.Path, help='exact prior offline receipt that binds the prepared Platform image to its source')
+    p.add_argument('--deadline-monotonic', type=float, help='absolute parent-owned monotonic deadline shared with the candidate supervisor')
+    p.add_argument('--local-run-id', help='parent-issued run identifier for custody labels')
     a=p.parse_args()
     observer = None
     if a.local_no_rebuild:
@@ -355,9 +364,18 @@ if __name__=='__main__':
         if a.local_event_receipt is None or a.prior_local_receipt is None:
             raise SystemExit('local no-rebuild mode requires an explicit event receipt and prior local receipt')
         try:
-            core_head = verify_core_candidate_parent(ROOT)
-            observer = LocalDockerObserver(a.local_event_receipt)
-            preflight = verify_temporal_inputs(pathlib.Path(a.platform), pathlib.Path(a.platform_prepared), a.prior_local_receipt)
+            if a.deadline_monotonic is None or a.local_run_id is None:
+                raise LocalNoRebuildError('local mode requires the parent deadline and run identity')
+            observer = LocalDockerObserver(
+                a.local_event_receipt,
+                deadline_monotonic=a.deadline_monotonic,
+                run_id=a.local_run_id,
+            )
+            core_head = verify_core_candidate_parent(ROOT, runner=observer.runner)
+            preflight = verify_temporal_inputs(
+                pathlib.Path(a.platform), pathlib.Path(a.platform_prepared), a.prior_local_receipt,
+                runner=observer.runner,
+            )
             observer._write({'type': 'preflight', 'core_head': core_head, 'platform_commit': preflight['platform_commit'], 'pins_sha256': preflight['platform_pins_sha256'], 'prepared_sha256': preflight['platform_prepared_sha256'], 'daemon_id': preflight['daemon']['daemon_id'], 'image_id': preflight['platform_image']['image_id'], 'architecture': preflight['platform_image']['architecture'], 'status': 'passed_policy_qualification_not_claimed'})
         except BaseException as exc:
             if observer is not None:
