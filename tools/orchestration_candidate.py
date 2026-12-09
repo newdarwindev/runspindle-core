@@ -13,6 +13,22 @@ import sys
 import tempfile
 from collections import Counter
 from typing import Any
+try:
+    from tools.temporal_local_no_rebuild import (
+        LocalNoRebuildError,
+        run_after_verified_preflight,
+        validate_no_rebuild_events,
+        verify_core_candidate_parent,
+        verify_temporal_inputs,
+    )
+except ModuleNotFoundError:
+    from temporal_local_no_rebuild import (
+        LocalNoRebuildError,
+        run_after_verified_preflight,
+        validate_no_rebuild_events,
+        verify_core_candidate_parent,
+        verify_temporal_inputs,
+    )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLATFORM_COMMIT = "da937c5b08ac8c310d226b432c5c46f673699739"
@@ -61,6 +77,23 @@ def digest(path: pathlib.Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def read_event_receipt(path: pathlib.Path) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line_number, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            events.append({"type": "receipt_parse_error", "status": "failed", "line": line_number})
+            continue
+        if not isinstance(event, dict):
+            events.append({"type": "receipt_parse_error", "status": "failed", "line": line_number})
+        else:
+            events.append(event)
+    return events
 
 
 def require_file(path: pathlib.Path, expected_sha256: str, label: str) -> None:
@@ -124,7 +157,7 @@ def preflight(platform: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def verify_harness(report: dict[str, Any], core_commit: str) -> list[dict[str, Any]]:
+def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild: bool = False) -> list[dict[str, Any]]:
     if report.get("status") != "passed" or report.get("cleanup") != "passed":
         raise RuntimeError("harness status or lane cleanup receipt failed")
     if report.get("live_acceptance") != "not_run":
@@ -136,6 +169,19 @@ def verify_harness(report: dict[str, Any], core_commit: str) -> list[dict[str, A
         raise RuntimeError("Core contract receipt status is invalid")
     if not REQUIRED_CHECKS.issubset(set(report.get("checks", []))):
         raise RuntimeError("one or more required Temporal readback checks are missing")
+    if local_no_rebuild:
+        local = report.get("local_no_rebuild")
+        if (
+            not isinstance(local, dict)
+            or local.get("status") != "passed"
+            or local.get("policy_qualification") != "not_claimed; Platform remains linux/arm64-only"
+            or local.get("live_acceptance") != "not_run"
+        ):
+            raise RuntimeError("local no-rebuild receipt or qualification boundary is invalid")
+        try:
+            validate_no_rebuild_events(local.get("events", []))
+        except LocalNoRebuildError as exc:
+            raise RuntimeError(str(exc)) from exc
     if core.get("platform_commit") != PLATFORM_COMMIT:
         raise RuntimeError("harness Platform commit differs from the pinned candidate")
     if core.get("platform_lane_sha256") != PLATFORM_LANE_SHA256:
@@ -273,7 +319,10 @@ def main() -> int:
     parser.add_argument("--platform", type=pathlib.Path, required=True)
     parser.add_argument("--report", type=pathlib.Path, required=True)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--local-no-rebuild", action="store_true", help="local-only, exact pinned image reuse; never enabled by default CI")
+    parser.add_argument("--prior-local-receipt", type=pathlib.Path, help="exact prior offline receipt anchoring the prepared image inputs")
     args = parser.parse_args()
+    event_receipt = args.report.with_suffix(args.report.suffix + ".events.jsonl")
     receipt: dict[str, Any] = {
         "schema_version": 1,
         "status": "failed",
@@ -284,7 +333,25 @@ def main() -> int:
         ).strip(),
     }
     try:
+        if args.local_no_rebuild:
+            if args.preflight_only:
+                raise RuntimeError("local no-rebuild fixture mode cannot be combined with preflight-only")
+            if os.environ.get("CI", "").lower() == "true" or os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+                raise RuntimeError("local no-rebuild mode is disabled in CI")
+            if os.environ.get("RUNSPINDLE_TEMPORAL_RETAIN", "0") != "0":
+                raise RuntimeError("local no-rebuild mode requires diagnostics retention to remain disabled")
+            if args.prior_local_receipt is None:
+                raise RuntimeError("local no-rebuild mode requires the exact prior local receipt")
+            verify_core_candidate_parent(ROOT)
+            if args.report.exists() or event_receipt.exists():
+                raise RuntimeError("local report or event receipt already exists")
         receipt["preflight"] = preflight(args.platform)
+        if args.local_no_rebuild:
+            receipt["local_no_rebuild_preflight"] = verify_temporal_inputs(
+                args.platform,
+                PLATFORM_PREPARED,
+                args.prior_local_receipt,
+            )
         if args.preflight_only:
             receipt["status"] = "passed"
             receipt["controls"] = {"positive": "all pinned inputs verified"}
@@ -309,12 +376,33 @@ def main() -> int:
                 "--report",
                 str(harness_report),
             ]
-            completed = subprocess.run(command, check=False)
+            if args.local_no_rebuild:
+                event_receipt.parent.mkdir(parents=True, exist_ok=True)
+                command.extend(
+                    [
+                        "--local-no-rebuild",
+                        "--local-event-receipt",
+                        str(event_receipt),
+                        "--prior-local-receipt",
+                        str(args.prior_local_receipt.resolve(strict=True)),
+                    ]
+                )
+            if args.local_no_rebuild:
+                completed = run_after_verified_preflight(
+                    lambda: verify_temporal_inputs(
+                        args.platform, PLATFORM_PREPARED, args.prior_local_receipt
+                    ),
+                    lambda _: subprocess.run(command, check=False),
+                )
+            else:
+                completed = subprocess.run(command, check=False)
             if completed.returncode != 0:
                 receipt["harness_exit_code"] = completed.returncode
+                if args.local_no_rebuild and event_receipt.is_file():
+                    receipt["local_no_rebuild_events"] = read_event_receipt(event_receipt)
                 raise RuntimeError("real Temporal contract harness failed")
             harness = json.loads(harness_report.read_text())
-        cases = verify_harness(harness, receipt["core_commit"])
+        cases = verify_harness(harness, receipt["core_commit"], local_no_rebuild=args.local_no_rebuild)
         receipt.update(
             {
                 "status": "passed",
@@ -325,11 +413,21 @@ def main() -> int:
                 ],
             }
         )
+        if args.local_no_rebuild:
+            receipt["local_no_rebuild"] = {
+                "status": "passed",
+                "policy_qualification": "not_claimed; Platform remains linux/arm64-only",
+                "live_acceptance": "not_run",
+                "event_receipt": str(event_receipt),
+                "event_receipt_sha256": digest(event_receipt),
+            }
         write_receipt(args.report, receipt)
         print(json.dumps(receipt, sort_keys=True))
         return 0
     except Exception as exc:
         receipt["failure"] = f"{type(exc).__name__}: {exc}"
+        if args.local_no_rebuild and event_receipt.is_file() and "local_no_rebuild_events" not in receipt:
+            receipt["local_no_rebuild_events"] = read_event_receipt(event_receipt)
         try:
             write_receipt(args.report, receipt)
         except FileExistsError:

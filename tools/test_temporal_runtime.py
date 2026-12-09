@@ -16,6 +16,16 @@ import uuid
 from runtime_artifact import validate
 from prepared_builder import select as select_prepared_builder
 from temporal_contract_receipts import observed_history_binding
+from temporal_local_no_rebuild import (
+    CLI_BINARY_SHA256,
+    CLI_LICENSE_SHA256,
+    PLATFORM_IMAGE_ID,
+    LocalDockerObserver,
+    LocalNoRebuildError,
+    validate_no_rebuild_events,
+    verify_core_candidate_parent,
+    verify_temporal_inputs,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -25,10 +35,49 @@ def check(value, message):
         raise AssertionError(message)
 
 
-def test(platform, platform_prepared, core_prepared, candidate_manifest=None, builder_archive=None):
+def test(platform, platform_prepared, core_prepared, candidate_manifest=None, builder_archive=None, local_observer=None):
     spec=importlib.util.spec_from_file_location('temporal_lane', pathlib.Path(platform)/'tools/temporal_lane.py')
     lane_module=importlib.util.module_from_spec(spec)
     exec(compile((pathlib.Path(platform)/'tools/temporal_lane.py').read_bytes(), str(pathlib.Path(platform)/'tools/temporal_lane.py'), 'exec'),lane_module.__dict__)
+    if local_observer is not None:
+        original_lane = lane_module.Lane
+
+        def reuse_only_verified_image(binary, license_bytes, architecture):
+            if architecture != 'amd64' or hashlib.sha256(binary).hexdigest() != CLI_BINARY_SHA256 or hashlib.sha256(license_bytes).hexdigest() != CLI_LICENSE_SHA256:
+                raise LocalNoRebuildError('local no-rebuild image inputs differ from pinned amd64 bytes')
+            inspected = local_observer.docker('image', 'inspect', '--format', '{{.Id}}', PLATFORM_IMAGE_ID, timeout=30, check=True)
+            if inspected.stdout.strip() != PLATFORM_IMAGE_ID:
+                raise LocalNoRebuildError('local Temporal image config digest differs from its exact pin')
+            local_observer._write({'type': 'image_reuse', 'image_id': PLATFORM_IMAGE_ID, 'architecture': 'amd64', 'status': 'verified_no_build'})
+            return PLATFORM_IMAGE_ID
+
+        class LocalNoRebuildLane(original_lane):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                local_observer.track_lane(network=self.network, volume=self.volume, server=self.server)
+                self._local_cleanup_finished = False
+
+            def close(self):
+                if self._local_cleanup_finished:
+                    return
+                error = None
+                try:
+                    super().close()
+                except BaseException as exc:
+                    error = exc
+                    local_observer._write({'type': 'cleanup_error', 'kind': 'lane', 'name': self.server, 'status': 'lane_close_failed', 'error_type': type(exc).__name__})
+                try:
+                    local_observer.verify_after_cleanup()
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+                self._local_cleanup_finished = True
+                if error is not None:
+                    raise error
+
+        lane_module.Lane = LocalNoRebuildLane
+        lane_module.docker = local_observer.docker
+        lane_module.build_verified_image = reuse_only_verified_image
     manifest=validate(ROOT,core_prepared,candidate_manifest=candidate_manifest)
     archive_path=pathlib.Path(builder_archive).resolve(strict=True) if builder_archive else None
     archive_receipt=None
@@ -130,7 +179,7 @@ def test(platform, platform_prepared, core_prepared, candidate_manifest=None, bu
             scripts[0]['online']=True;write_scripts()
             receipt=directory/f'effect-{job}.json'
             poll(receipt.exists)
-            poll(lambda:subprocess.check_output(['docker','inspect',worker,'--format','{{.State.ExitCode}}'],text=True).strip()=='93')
+            poll(lambda:lane_module.docker('inspect',worker,'--format','{{.State.ExitCode}}',timeout=30,check=True).stdout.strip()=='93')
             check(sum(e['action']=='launch' for e in events())==1,'launch effect count before recovery')
             scripts[0].update(crash_after_launch=False,authorized=False);write_scripts()
             lane.restart()
@@ -261,8 +310,9 @@ def test(platform, platform_prepared, core_prepared, candidate_manifest=None, bu
             contract_receipts.append({'case':'replay','status':'passed','positive_control':'all retained histories replayed and post-replay workflow snapshots matched pre-replay outcomes','negative_control':'independent peer ledger unchanged by replay','peer_event_count_before_replay':len(ledger),'peer_event_count_after_replay':len(events()),'expected_and_observed_outcomes':{k:v['state'] for k,v in replay_expected.items()},'deadline_seconds':40,'cleanup':'verified_at_lane_teardown','evidence_class':'real_temporal_with_scoped_synthetic_peer'})
             contract_receipts.append({'case':'identity','status':'passed','positive_control':'native session and full binding survived worker recovery, history inputs, and replay readbacks','negative_control':'conflicting host binding rejected','binding':snap['binding'],'history_bindings':{k:{field:v[field] for field in ('task_id','revision','operation_id','policy_revision','host_id','workspace_id','lease_epoch')} for k,v in replayed_bindings.items()},'post_replay_snapshots_equal':True,'deadline_seconds':40,'cleanup':'verified_at_lane_teardown','evidence_class':'real_temporal_with_scoped_synthetic_peer'})
         # Lane cleanup is checked after worker failure and successful replay alike.
-        for name in [lane.name,worker,worker2]:
-            check(subprocess.run(['docker','inspect',name],capture_output=True,timeout=30).returncode!=0,'container leaked')
+        if local_observer is None:
+            for name in [lane.name,worker,worker2]:
+                check(subprocess.run(['docker','inspect',name],capture_output=True,timeout=30).returncode!=0,'container leaked')
         report={'status':'passed','evidence_class':'isolated_integration','checks':checks,'image_id':image,
                 'sdk_revision':manifest['sdk_revision'],'source_hashes':manifest['source_hashes'],
                 'launch_count':2,'cancel_count':1,'race_observations':{'before_release':held,'online_reply_after_release':online_reply,'temporal_history_order':race_history_order},'cleanup':'passed','live_acceptance':'not_run',
@@ -292,7 +342,40 @@ if __name__=='__main__':
     p.add_argument('--candidate-manifest',help='explicit local candidate manifest; still validates current source, labels and executable bytes')
     p.add_argument('--builder-archive',required=True,help='exact local builder archive whose bytes and config must match temporal/toolchain.json')
     p.add_argument('--report',default=str(ROOT/'local/runtime-tests.json'))
+    p.add_argument('--local-no-rebuild', action='store_true', help='local-only; reuse one exact prepared amd64 Temporal image ID without build/pull/load')
+    p.add_argument('--local-event-receipt', type=pathlib.Path, help='new exclusive credential-free Docker lifecycle receipt for local no-rebuild mode')
+    p.add_argument('--prior-local-receipt', type=pathlib.Path, help='exact prior offline receipt that binds the prepared Platform image to its source')
     a=p.parse_args()
-    report=test(a.platform,a.platform_prepared,a.core_prepared,a.candidate_manifest,a.builder_archive)
+    observer = None
+    if a.local_no_rebuild:
+        if os.environ.get('CI', '').lower() == 'true' or os.environ.get('GITHUB_ACTIONS', '').lower() == 'true':
+            raise SystemExit('local no-rebuild mode is disabled in CI')
+        if os.environ.get('RUNSPINDLE_TEMPORAL_RETAIN', '0') != '0':
+            raise SystemExit('local no-rebuild mode requires diagnostics retention to remain disabled')
+        if a.local_event_receipt is None or a.prior_local_receipt is None:
+            raise SystemExit('local no-rebuild mode requires an explicit event receipt and prior local receipt')
+        try:
+            core_head = verify_core_candidate_parent(ROOT)
+            observer = LocalDockerObserver(a.local_event_receipt)
+            preflight = verify_temporal_inputs(pathlib.Path(a.platform), pathlib.Path(a.platform_prepared), a.prior_local_receipt)
+            observer._write({'type': 'preflight', 'core_head': core_head, 'platform_commit': preflight['platform_commit'], 'pins_sha256': preflight['platform_pins_sha256'], 'prepared_sha256': preflight['platform_prepared_sha256'], 'daemon_id': preflight['daemon']['daemon_id'], 'image_id': preflight['platform_image']['image_id'], 'architecture': preflight['platform_image']['architecture'], 'status': 'passed_policy_qualification_not_claimed'})
+        except BaseException as exc:
+            if observer is not None:
+                observer._write({'type': 'preflight_failure', 'status': 'failed_before_runtime', 'error_type': type(exc).__name__})
+                observer.close_receipt()
+            raise
+    try:
+        report=test(a.platform,a.platform_prepared,a.core_prepared,a.candidate_manifest,a.builder_archive,observer)
+        if observer is not None:
+            events=[json.loads(line) for line in a.local_event_receipt.read_text().splitlines()]
+            cleanup=validate_no_rebuild_events(events)
+            report['local_no_rebuild']={'status':'passed','policy_qualification':'not_claimed; Platform remains linux/arm64-only','live_acceptance':'not_run','event_receipt':str(a.local_event_receipt),'events':events,'independent_cleanup':cleanup}
+    except BaseException as exc:
+        if observer is not None:
+            observer._write({'type':'fixture_failure','status':'failed','error_type':type(exc).__name__})
+        raise
+    finally:
+        if observer is not None:
+            observer.close_receipt()
     pathlib.Path(a.report).write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(report))
