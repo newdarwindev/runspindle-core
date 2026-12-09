@@ -15,6 +15,7 @@ import time
 import uuid
 from runtime_artifact import validate
 from prepared_builder import select as select_prepared_builder
+from temporal_contract_receipts import observed_history_binding
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -221,14 +222,8 @@ def test(platform, platform_prepared, core_prepared, candidate_manifest=None, bu
                         call=json.loads(base64.b64decode(payload))
                         if isinstance(call.get('admission'),dict) and call.get('action'):
                             scheduled_calls.append(call)
-                            check(call['admission']['task_id']==expected['task_id'] and
-                                  call['admission']['operation_id']==expected['operation_id'] and
-                                  call['admission']['host_id']==expected['host_id'] and
-                                  call['admission']['workspace_id']==expected['workspace_id'] and
-                                  call['admission']['lease_epoch']==expected['lease_epoch'],
-                                  f'history changed execution binding for {workflow_id}')
                     check(scheduled_calls,f'history has no effect-port calls for {workflow_id}')
-                    replayed_bindings[workflow_id]=expected_admissions[workflow_id]
+                    replayed_bindings[workflow_id]=observed_history_binding(expected,scheduled_calls)
                 if workflow_id==race_job:
                     scheduled={}
                     completed_online=[]

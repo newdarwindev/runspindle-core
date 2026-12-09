@@ -11,6 +11,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -44,6 +45,8 @@ REQUIRED_CHECKS = {
 BOUND_WORKTREE_FILES = (
     ".github/workflows/orchestration-test.yml",
     "tools/orchestration_candidate.py",
+    "tools/temporal_contract_receipts.py",
+    "tools/test_temporal_contract_receipts.py",
     "tools/test_temporal_runtime.py",
     "tools/runtime_artifact.py",
     "tools/prepare_temporal_runtime.py",
@@ -154,7 +157,13 @@ def verify_harness(report: dict[str, Any], core_commit: str) -> list[dict[str, A
     ):
         raise RuntimeError("builder archive bytes/receipt do not match Core #94")
     cases = core.get("cases")
-    if not isinstance(cases, list) or {c.get("case") for c in cases} != EXPECTED_CASES:
+    if (
+        not isinstance(cases, list)
+        or len(cases) != len(EXPECTED_CASES)
+        or any(not isinstance(case, dict) for case in cases)
+        or Counter(case.get("case") for case in cases)
+        != Counter({name: 1 for name in EXPECTED_CASES})
+    ):
         raise RuntimeError("one or more required per-case receipts are missing")
     for case in cases:
         if case.get("status") != "passed":
@@ -178,31 +187,47 @@ def verify_harness(report: dict[str, Any], core_commit: str) -> list[dict[str, A
     if cancellation.get("accepted_cancel_effect_count") != 1:
         raise RuntimeError("cancellation effect readback failed")
     replay = next(c for c in cases if c["case"] == "replay")
-    if replay.get("peer_event_count_before_replay") != replay.get(
-        "peer_event_count_after_replay"
+    count_before = replay.get("peer_event_count_before_replay")
+    count_after = replay.get("peer_event_count_after_replay")
+    if (
+        type(count_before) is not int
+        or type(count_after) is not int
+        or count_before < 0
+        or count_after < 0
+        or count_before != count_after
     ):
         raise RuntimeError("replay repeated peer effects")
     outcomes = replay.get("expected_and_observed_outcomes", {})
-    if sorted(outcomes.values()) != sorted(
-        ["observed_completed", "observed_completed", "observed_cancelled"]
+    if (
+        not isinstance(outcomes, dict)
+        or len(outcomes) != 3
+        or Counter(outcomes.values())
+        != Counter(
+            ["observed_completed", "observed_completed", "observed_cancelled"]
+        )
     ):
         raise RuntimeError("replay terminal outcome readback differs from expectation")
     identity = next(c for c in cases if c["case"] == "identity")
-    if not identity.get("history_bindings") or not identity.get(
-        "post_replay_snapshots_equal"
+    histories = identity.get("history_bindings")
+    expected_workflow_ids = {
+        retry.get("retry_job_id"),
+        "job-" + hashlib.sha256(b"task-1\n2").hexdigest(),
+        "job-" + hashlib.sha256(b"task-race\n1").hexdigest(),
+    }
+    if (
+        not isinstance(histories, dict)
+        or len(histories) != 3
+        or None in expected_workflow_ids
+        or set(outcomes) != expected_workflow_ids
+        or set(histories) != set(outcomes)
+        or identity.get("post_replay_snapshots_equal") is not True
     ):
         raise RuntimeError("execution identity/replay readback is missing")
-    required_binding_fields = {
-        "task_id",
-        "revision",
-        "operation_id",
-        "policy_revision",
-        "host_id",
-        "workspace_id",
-        "lease_epoch",
-    }
-    for binding in identity["history_bindings"].values():
-        if not required_binding_fields.issubset(binding):
+    sys.path.insert(0, str(ROOT))
+    from tools.temporal_contract_receipts import complete_binding, equal_complete_bindings
+
+    for binding in histories.values():
+        if not complete_binding(binding):
             raise RuntimeError("history execution identity binding is incomplete")
         if (
             binding["policy_revision"] != "policy-1"
@@ -211,16 +236,28 @@ def verify_harness(report: dict[str, Any], core_commit: str) -> list[dict[str, A
             or binding["lease_epoch"] != 1
         ):
             raise RuntimeError("history execution identity binding changed")
-    for workflow_id, binding in identity["history_bindings"].items():
-        expected = (
-            "observed_cancelled"
-            if binding["task_id"] == "task-race"
-            else "observed_completed"
+    expected_history = {
+        ("task-1", 1, "operation-1"): "observed_completed",
+        ("task-1", 2, "operation-2"): "observed_completed",
+        ("task-race", 1, "race-operation"): "observed_cancelled",
+    }
+    observed_history = Counter()
+    for workflow_id, binding in histories.items():
+        identity_key = (
+            binding["task_id"],
+            binding["revision"],
+            binding["operation_id"],
         )
-        if outcomes.get(workflow_id) != expected:
+        expected = expected_history.get(identity_key)
+        if expected is None or outcomes.get(workflow_id) != expected:
             raise RuntimeError("replay outcome is not bound to its execution identity")
-    if identity.get("binding") != retry.get("binding"):
-        raise RuntimeError("execution identity changed across the retry receipt")
+        observed_history[identity_key] += 1
+    if observed_history != Counter(expected_history.keys()):
+        raise RuntimeError("history bindings do not cover each expected workflow revision")
+    try:
+        equal_complete_bindings(retry.get("binding"), identity.get("binding"))
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     return cases
 
 
