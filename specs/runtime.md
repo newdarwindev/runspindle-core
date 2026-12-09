@@ -107,6 +107,17 @@ Browser/delivery/provider ports are not exercised. Issues #1–3 remain open for
 production authority, actual sibling protocols, trusted freshness/fencing, durable
 accepted artifacts/delivery and wider store/concurrency/version qualification.
 
+The runtime harness also emits four contract receipts for duplicate-delivery retry,
+cancellation, replay and execution identity. Retry reconciles a lost launch reply,
+then repeats the exact delivery and requires the original workflow ID and one peer
+launch; revoked authority and conflicting bindings are negative controls.
+Cancellation requires a stale binding to fail, the exact binding to succeed, and
+pre-dispatch cancellation to leave no launch or native session. Replay validates
+real Temporal histories while requiring the independently fsynced peer ledger to
+remain unchanged. Identity receipts bind the observed session and full operation
+binding across worker restart, duplicate delivery and history replay. Each receipt
+has a bounded deadline and is marked clean only after lane teardown is verified.
+
 ## Synthetic admission boundary checkpoints
 
 The development CLI can explicitly attach SDK worker interceptors at admission

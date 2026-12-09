@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Run the pinned local Core Temporal contracts as one acceptance candidate."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PLATFORM_COMMIT = "da937c5b08ac8c310d226b432c5c46f673699739"
+PLATFORM_LANE_SHA256 = "f8c2a6f698282fb1376f8fba236024d2140161bacb277d8849b45d2fa8d86cfb"
+PLATFORM_PREPARED = pathlib.Path(
+    "/srv/builds/cargo/runspindle-h02-runtime-candidate-20261207/platform-prepared-amd64"
+)
+PLATFORM_PREPARED_SHA256 = "f0dc8ca20763bc4020f784ec8178f08ff81c2238aa31b244154784c148d9ce56"
+CORE_PREPARED = pathlib.Path(
+    "/srv/builds/cargo/core-temporal-contracts-20261209/prepared"
+)
+CORE_MANIFEST_SHA256 = "da4fc0c187bd0c5a525938ab1452bf31e2c8c8c6e4bf4edceaf282b793471ec7"
+BUILDER_ARCHIVE = pathlib.Path(
+    "/srv/builds/runspindle-fleet-input-cache-20261202/sha256/"
+    "9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c"
+)
+BUILDER_SHA256 = "9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c"
+BUILDER_BYTES = 621462027
+EXPECTED_CASES = {"retry", "cancellation", "replay", "identity"}
+REQUIRED_CHECKS = {
+    "lost_reply_discover_before_retry",
+    "retried_duplicate_delivery_same_job_no_duplicate_effect",
+    "cancel_during_online_observation_zero_launch",
+    "history_records_online_reply_after_cancel_acceptance",
+    "real_history_replay_registry_and_operations",
+    "independent_launch_and_cancel_counts_and_order",
+    "replay_preserves_terminal_outcomes_and_bindings",
+    "history_activity_inputs_preserve_complete_execution_identity",
+}
+BOUND_WORKTREE_FILES = (
+    ".github/workflows/orchestration-test.yml",
+    "tools/orchestration_candidate.py",
+    "tools/test_temporal_runtime.py",
+    "tools/runtime_artifact.py",
+    "tools/prepare_temporal_runtime.py",
+    "specs/runtime.md",
+    "docs/IMPLEMENTATION_EVIDENCE.md",
+)
+
+
+def digest(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def require_file(path: pathlib.Path, expected_sha256: str, label: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"missing or unsafe {label}: {path}")
+    if digest(path) != expected_sha256:
+        raise RuntimeError(f"{label} digest mismatch: {path}")
+
+
+def preflight(platform: pathlib.Path) -> dict[str, Any]:
+    platform = platform.resolve(strict=True)
+    observed_commit = subprocess.check_output(
+        ["git", "-C", str(platform), "rev-parse", "HEAD"], text=True
+    ).strip()
+    if observed_commit != PLATFORM_COMMIT:
+        raise RuntimeError("Platform checkout is not the approved exact main revision")
+    require_file(platform / "tools/temporal_lane.py", PLATFORM_LANE_SHA256, "Platform lane")
+    require_file(
+        PLATFORM_PREPARED / "prepared.json",
+        PLATFORM_PREPARED_SHA256,
+        "prepared Platform lane metadata",
+    )
+    require_file(
+        CORE_PREPARED / "manifest.json", CORE_MANIFEST_SHA256, "Core candidate manifest"
+    )
+    require_file(BUILDER_ARCHIVE, BUILDER_SHA256, "x64 builder archive")
+    if BUILDER_ARCHIVE.stat().st_size != BUILDER_BYTES:
+        raise RuntimeError("x64 builder archive size mismatch")
+
+    os.environ["RUNSPINDLE_BUILDER_ARCHIVE"] = str(BUILDER_ARCHIVE)
+    sys.path.insert(0, str(ROOT))
+    from tools.prepared_builder import select
+    from tools.runtime_artifact import validate
+
+    key, builder = select(require_image=True)
+    if key != "linux/x86_64":
+        raise RuntimeError(f"candidate requires native x64 builder, found {key}")
+    if builder["builder_image_id"] != "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb":
+        raise RuntimeError("builder image ID differs from Core #94 receipt")
+    manifest = validate(
+        ROOT,
+        CORE_PREPARED,
+        candidate_manifest=CORE_PREPARED / "manifest.json",
+    )
+    if manifest["image_id"] != "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1":
+        raise RuntimeError("Core runtime candidate image ID changed")
+    return {
+        "status": "passed",
+        "core_working_file_sha256": {
+            name: digest(ROOT / name) for name in BOUND_WORKTREE_FILES
+        },
+        "platform_commit": observed_commit,
+        "platform_lane_sha256": PLATFORM_LANE_SHA256,
+        "platform_prepared_manifest_sha256": PLATFORM_PREPARED_SHA256,
+        "core_candidate_manifest_sha256": CORE_MANIFEST_SHA256,
+        "core_candidate_image_id": manifest["image_id"],
+        "builder_archive_path": str(BUILDER_ARCHIVE),
+        "builder_archive_size_bytes": BUILDER_BYTES,
+        "builder_archive_sha256": BUILDER_SHA256,
+        "builder_image_id": builder["builder_image_id"],
+    }
+
+
+def verify_harness(report: dict[str, Any], core_commit: str) -> list[dict[str, Any]]:
+    if report.get("status") != "passed" or report.get("cleanup") != "passed":
+        raise RuntimeError("harness status or lane cleanup receipt failed")
+    if report.get("live_acceptance") != "not_run":
+        raise RuntimeError("offline candidate must not claim live acceptance")
+    core = report.get("core_temporal_contracts", {})
+    if core.get("core_base_commit") != core_commit:
+        raise RuntimeError("harness report is not bound to the current Core commit")
+    if core.get("status") != "passed" or core.get("live_acceptance") != "not_run":
+        raise RuntimeError("Core contract receipt status is invalid")
+    if not REQUIRED_CHECKS.issubset(set(report.get("checks", []))):
+        raise RuntimeError("one or more required Temporal readback checks are missing")
+    if core.get("platform_commit") != PLATFORM_COMMIT:
+        raise RuntimeError("harness Platform commit differs from the pinned candidate")
+    if core.get("platform_lane_sha256") != PLATFORM_LANE_SHA256:
+        raise RuntimeError("harness Platform lane source digest differs from the pin")
+    if core.get("platform_prepared_manifest_sha256") != PLATFORM_PREPARED_SHA256:
+        raise RuntimeError("harness Platform prepared digest differs from the pin")
+    if core.get("candidate_manifest_sha256") != CORE_MANIFEST_SHA256:
+        raise RuntimeError("harness Core candidate manifest digest differs from the pin")
+    if core.get("image_id") != "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1":
+        raise RuntimeError("harness Core runtime image differs from the pinned candidate")
+    archive = core.get("builder_archive", {})
+    if (
+        archive.get("size_bytes") != BUILDER_BYTES
+        or archive.get("sha256") != BUILDER_SHA256
+        or archive.get("config_image_id")
+        != "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb"
+        or archive.get("matches_core_94_receipt") is not True
+        or archive.get("root_guest_image") is not False
+    ):
+        raise RuntimeError("builder archive bytes/receipt do not match Core #94")
+    cases = core.get("cases")
+    if not isinstance(cases, list) or {c.get("case") for c in cases} != EXPECTED_CASES:
+        raise RuntimeError("one or more required per-case receipts are missing")
+    for case in cases:
+        if case.get("status") != "passed":
+            raise RuntimeError(f"{case.get('case')} case did not pass")
+        if case.get("cleanup") != "verified_at_lane_teardown":
+            raise RuntimeError(f"{case.get('case')} cleanup receipt is missing")
+        if not case.get("positive_control") or not case.get("negative_control"):
+            raise RuntimeError(f"{case.get('case')} control receipt is missing")
+        if not isinstance(case.get("deadline_seconds"), int) or not (
+            1 <= case["deadline_seconds"] <= 60
+        ):
+            raise RuntimeError(f"{case.get('case')} deadline receipt is missing or too large")
+    retry = next(c for c in cases if c["case"] == "retry")
+    if retry.get("launch_count_before_and_after_recovery") != 1 or retry.get(
+        "launch_count_after_duplicate_retry"
+    ) != 1:
+        raise RuntimeError("retry no-duplicate-effect readback failed")
+    cancellation = next(c for c in cases if c["case"] == "cancellation")
+    if cancellation.get("pre_dispatch_orphan_launches") != 0:
+        raise RuntimeError("cancellation orphan-work readback failed")
+    if cancellation.get("accepted_cancel_effect_count") != 1:
+        raise RuntimeError("cancellation effect readback failed")
+    replay = next(c for c in cases if c["case"] == "replay")
+    if replay.get("peer_event_count_before_replay") != replay.get(
+        "peer_event_count_after_replay"
+    ):
+        raise RuntimeError("replay repeated peer effects")
+    outcomes = replay.get("expected_and_observed_outcomes", {})
+    if sorted(outcomes.values()) != sorted(
+        ["observed_completed", "observed_completed", "observed_cancelled"]
+    ):
+        raise RuntimeError("replay terminal outcome readback differs from expectation")
+    identity = next(c for c in cases if c["case"] == "identity")
+    if not identity.get("history_bindings") or not identity.get(
+        "post_replay_snapshots_equal"
+    ):
+        raise RuntimeError("execution identity/replay readback is missing")
+    required_binding_fields = {
+        "task_id",
+        "revision",
+        "operation_id",
+        "policy_revision",
+        "host_id",
+        "workspace_id",
+        "lease_epoch",
+    }
+    for binding in identity["history_bindings"].values():
+        if not required_binding_fields.issubset(binding):
+            raise RuntimeError("history execution identity binding is incomplete")
+        if (
+            binding["policy_revision"] != "policy-1"
+            or binding["host_id"] != "offline-selected-host"
+            or binding["workspace_id"] != "selected-workspace"
+            or binding["lease_epoch"] != 1
+        ):
+            raise RuntimeError("history execution identity binding changed")
+    for workflow_id, binding in identity["history_bindings"].items():
+        expected = (
+            "observed_cancelled"
+            if binding["task_id"] == "task-race"
+            else "observed_completed"
+        )
+        if outcomes.get(workflow_id) != expected:
+            raise RuntimeError("replay outcome is not bound to its execution identity")
+    if identity.get("binding") != retry.get("binding"):
+        raise RuntimeError("execution identity changed across the retry receipt")
+    return cases
+
+
+def write_receipt(path: pathlib.Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2)
+        stream.write("\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platform", type=pathlib.Path, required=True)
+    parser.add_argument("--report", type=pathlib.Path, required=True)
+    parser.add_argument("--preflight-only", action="store_true")
+    args = parser.parse_args()
+    receipt: dict[str, Any] = {
+        "schema_version": 1,
+        "status": "failed",
+        "evidence_class": "offline_candidate",
+        "live_acceptance": "not_run",
+        "core_commit": subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+        ).strip(),
+    }
+    try:
+        receipt["preflight"] = preflight(args.platform)
+        if args.preflight_only:
+            receipt["status"] = "passed"
+            receipt["controls"] = {"positive": "all pinned inputs verified"}
+            write_receipt(args.report, receipt)
+            print(json.dumps(receipt, sort_keys=True))
+            return 0
+        with tempfile.TemporaryDirectory(prefix="core-temporal-harness-") as tmp:
+            harness_report = pathlib.Path(tmp) / "harness.json"
+            command = [
+                sys.executable,
+                str(ROOT / "tools/test_temporal_runtime.py"),
+                "--platform",
+                str(args.platform.resolve()),
+                "--platform-prepared",
+                str(PLATFORM_PREPARED),
+                "--core-prepared",
+                str(CORE_PREPARED),
+                "--candidate-manifest",
+                str(CORE_PREPARED / "manifest.json"),
+                "--builder-archive",
+                str(BUILDER_ARCHIVE),
+                "--report",
+                str(harness_report),
+            ]
+            completed = subprocess.run(command, check=False)
+            if completed.returncode != 0:
+                receipt["harness_exit_code"] = completed.returncode
+                raise RuntimeError("real Temporal contract harness failed")
+            harness = json.loads(harness_report.read_text())
+        cases = verify_harness(harness, receipt["core_commit"])
+        receipt.update(
+            {
+                "status": "passed",
+                "harness": harness,
+                "cases": [
+                    {"case": c["case"], "status": c["status"], "cleanup": c["cleanup"]}
+                    for c in cases
+                ],
+            }
+        )
+        write_receipt(args.report, receipt)
+        print(json.dumps(receipt, sort_keys=True))
+        return 0
+    except Exception as exc:
+        receipt["failure"] = f"{type(exc).__name__}: {exc}"
+        try:
+            write_receipt(args.report, receipt)
+        except FileExistsError:
+            pass
+        print(json.dumps(receipt, sort_keys=True), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

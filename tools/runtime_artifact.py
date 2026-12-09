@@ -19,9 +19,12 @@ def validate(
     prepared: str | pathlib.Path,
     *,
     history_record: HistoryBuild | None = None,
+    candidate_manifest: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     root = pathlib.Path(root)
-    if history_record is not None:
+    if candidate_manifest is not None:
+        declared = json.loads(pathlib.Path(candidate_manifest).read_text())
+    elif history_record is not None:
         declared = history_record.runtime
     else:
         declared = json.loads((root / "docs/runtime-build.json").read_text())
