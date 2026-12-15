@@ -76,8 +76,9 @@
     "current_checkout_revision": "8fd353625fb7724ae0aadd4b6ff16a36b4b3c898",
     "current_replay": "not_run",
     "evidence": "docs/runtime-tests.json",
+    "historical_core_base": "37e0594269e52446d66b565adbbad0663394aa9d",
+    "historical_hash_matching_revision": "d50e219c8df21b06bfdc2eba75e6a58ed9b4596e",
     "historical_observed_at": "2026-11-13T19:44:45.466620+00:00",
-    "historical_source_revision": "37e0594269e52446d66b565adbbad0663394aa9d",
     "mismatched_source_files": [
       "Cargo.lock",
       "Cargo.toml",
