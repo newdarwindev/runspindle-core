@@ -248,6 +248,35 @@ fn signed(req: &ApprovalRequest) -> String {
 }
 
 #[test]
+fn signing_bytes_check_generation_and_predecessor_bounds() {
+    let temp = Temp::new();
+    let mut artifacts = Store::open(temp.file("artifacts.sqlite")).unwrap();
+    let mut req = request(&mut artifacts);
+    assert!(req.signing_bytes().is_ok());
+
+    // The next generation must still fit in a signed SQLite integer.
+    req.generation = i64::MAX as u64 - 1;
+    req.predecessor = Some(req.baseline.clone());
+    assert!(req.signing_bytes().is_ok());
+    for generation in [i64::MAX as u64, u64::MAX] {
+        req.generation = generation;
+        assert!(req.signing_bytes().is_err());
+    }
+
+    req.generation = 1;
+    let mut predecessor = req.baseline.clone();
+    predecessor.binding.lease_epoch += 1;
+    assert!(predecessor.valid());
+    req.predecessor = Some(predecessor);
+    assert!(req.signing_bytes().is_err());
+
+    let mut predecessor = req.baseline.clone();
+    predecessor.artifact_revision = 0;
+    req.predecessor = Some(predecessor);
+    assert!(req.signing_bytes().is_err());
+}
+
+#[test]
 fn exact_approval_is_durable_idempotent_and_generation_bound() {
     let temp = Temp::new();
     let mut artifacts = Store::open(temp.file("artifacts.sqlite")).unwrap();

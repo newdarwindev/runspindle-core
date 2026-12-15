@@ -126,6 +126,7 @@ pub(crate) const ARTIFACT_SCHEMA: &[SchemaObject] = &[
     ("trigger", "acceptances_immutable", "CREATE TRIGGER IF NOT EXISTS acceptances_immutable BEFORE UPDATE ON acceptances BEGIN SELECT RAISE(ABORT,'immutable acceptance');END;"),
     ("trigger", "acceptances_retained", "CREATE TRIGGER IF NOT EXISTS acceptances_retained BEFORE DELETE ON acceptances BEGIN SELECT RAISE(ABORT,'retained acceptance');END;"),
 ];
+#[cfg(feature = "delivery-runtime")]
 pub(crate) fn schema_object_exists(connection: &Connection, name: &str) -> anyhow::Result<bool> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",

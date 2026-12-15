@@ -158,7 +158,7 @@
     "contract": "runspindle.candidate-approval.v1",
     "implementation": "opt_in_signed_candidate_receipts_global_budget_and_operator_managed_sqlite_trust_source",
     "evidence": "docs/CANDIDATE_APPROVAL.md",
-    "component_tests": "passed_synthetic_six_tests",
+    "component_tests": "passed_synthetic_seven_tests",
     "production_trust_source": "operator_managed_sqlite_candidate_not_deployment_qualified",
     "serving_activation": "not_implemented",
     "core_refinery_joint_qualification": "not_run",

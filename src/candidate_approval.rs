@@ -93,7 +93,7 @@ impl ApprovalRequest {
     }
     fn valid(&self) -> bool {
         self.version == VERSION
-            && self.generation <= i64::MAX as u64 - 1
+            && self.generation < i64::MAX as u64
             && self.not_before_ms < self.expires_at_ms
             && valid_id(&self.namespace)
             && valid_id(&self.request_id)
@@ -127,7 +127,7 @@ impl ApprovalRequest {
             && self
                 .predecessor
                 .as_ref()
-                .map_or(true, |r| r.valid() && r.binding == self.candidate.binding)
+                .is_none_or(|r| r.valid() && r.binding == self.candidate.binding)
     }
 }
 
@@ -308,7 +308,8 @@ impl TrustSource for SqliteTrustSource {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch("PRAGMA query_only=ON;")?;
         trust_schema(&connection)?;
-        let grant: Option<(u64, Vec<u8>, u64, u64, u64, u64, bool)> = connection
+        type GrantRow = (u64, Vec<u8>, u64, u64, u64, u64, bool);
+        let grant: Option<GrantRow> = connection
             .query_row(
                 "SELECT g.trust_epoch,g.public_key,g.not_before_ms,g.expires_at_ms,g.max_spend_microusd,g.max_provider_calls,EXISTS(SELECT 1 FROM approver_revocations r WHERE r.issuer=g.issuer AND r.key_id=g.key_id AND r.namespace=g.namespace AND r.candidate_sha256=g.candidate_sha256 AND r.policy_revision=g.policy_revision AND r.generation=g.generation AND r.trust_epoch=g.trust_epoch) FROM approver_grants g WHERE g.issuer=?1 AND g.key_id=?2 AND g.namespace=?3 AND g.candidate_sha256=?4 AND g.policy_revision=?5 AND g.generation=?6 ORDER BY g.trust_epoch DESC LIMIT 1",
                 params![issuer,key_id,namespace,candidate_sha256,policy_revision,i64::try_from(generation)?],

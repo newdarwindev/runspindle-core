@@ -44,7 +44,11 @@ authorize output, call a model provider, or implement rollback itself.
 reopen and generation advance; forged, expired, revoked and wrong-role
 approvals; failed safety, held-out and budget evidence; cumulative global budget
 enforcement; trust grant, exact-scope lookup, revocation and key rotation; and
-eight-contender same-generation and cross-namespace races (6 tests).
+eight-contender same-generation and cross-namespace races. A seventh test
+checks the upper generation bound and rejects malformed predecessors and
+predecessors from a different lease before signing. The focused lint check
+uses `cargo clippy --offline --locked --features candidate-approval --test
+candidate_approval -- -D warnings`.
 `cargo fmt --all
 -- --check`, `git diff --check` and `python3 tools/check_scaffold.py` pass.
 
