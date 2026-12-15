@@ -372,7 +372,7 @@ fn exact_approval_is_durable_idempotent_and_generation_bound() {
             1000,
         )
         .is_err());
-    approvals
+    let second = approvals
         .approve(
             &artifacts,
             &next,
@@ -432,9 +432,57 @@ fn exact_approval_is_durable_idempotent_and_generation_bound() {
         .unwrap_err()
         .to_string()
         .contains("global candidate budget exceeded"));
-    assert!(approvals
-        .approve(&artifacts, &req, &signature, &trust, 1000)
-        .is_ok());
+    assert_eq!(
+        approvals
+            .approve(&artifacts, &req, &signature, &trust, 1000)
+            .unwrap(),
+        first
+    );
+    let mut stale = req.clone();
+    stale.request_id = "approval-stale".into();
+    let err = approvals
+        .approve(&artifacts, &stale, &signed(&stale), &trust, 1000)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "stale generation or predecessor");
+    drop(approvals);
+
+    let db = rusqlite::Connection::open_with_flags(
+        temp.file("approvals.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut history = db
+        .prepare(
+            "SELECT generation, request_id, receipt_sha256 FROM candidate_approvals
+             WHERE namespace = ?1 ORDER BY generation",
+        )
+        .unwrap();
+    let rows: Vec<(u64, String, String)> = history
+        .query_map([&req.namespace], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (0, req.request_id, first.receipt_sha256),
+            (1, next.request_id, second.receipt_sha256),
+        ]
+    );
+    let (generation, candidate): (u64, String) = db
+        .query_row(
+            "SELECT next_generation, candidate_reference FROM approval_heads WHERE namespace = ?1",
+            [&req.namespace],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(generation, 2);
+    assert_eq!(
+        serde_json::from_str::<ArtifactRef>(&candidate).unwrap(),
+        next.candidate
+    );
 }
 
 #[test]

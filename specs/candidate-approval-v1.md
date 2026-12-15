@@ -88,9 +88,11 @@ loaded. Output readback and output authorization remain separate.
   fail without a retained approval;
 - changed candidate bytes and every changed evidence digest fail;
 - missing cost, safety, held-out or budget evidence fails;
-- stale and skipped generations, wrong predecessor and replay after a newer
-  approval fail;
-- exact replay returns the same retained approval without changing state;
+- reject new requests that use a stale generation, skip a generation or name
+  the wrong predecessor.
+- an exact replay still has to pass current authorization and evidence checks.
+  It returns the retained approval without changing state, even after a newer
+  approval advances the namespace.
 - capacity, concurrent conflict and fresh-process recovery retain the same
   exact approval or fail closed, including simultaneous approvals in separate
   namespaces sharing the global budget;
