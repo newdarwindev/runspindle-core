@@ -3,6 +3,34 @@ Current extension: the optional bounded Temporal runtime is documented in
 and [runtime-build.json](runtime-build.json). The records below retain the exact
 historical process-local model scope; they are not the current durable-lane report.
 
+## Core Temporal retry, cancellation, replay and identity (2026-12-09)
+
+The four focused contract receipts are recorded in
+[core-temporal-contracts-local-20261209.json](core-temporal-contracts-local-20261209.json)
+and rerun against the refreshed Platform main in
+[core-temporal-contracts-local-20261209-platform-da937c5.json](core-temporal-contracts-local-20261209-platform-da937c5.json).
+They were executed against Core base `8fd353625fb7724ae0aadd4b6ff16a36b4b3c898`
+with the working-file hashes recorded in the receipt, real SDK/Temporal workflows,
+and scoped synthetic peer effects. Retry reconciliation plus duplicate delivery
+kept the launch count at one; cancellation left zero pre-dispatch launches; replay
+left the independent ledger at 33 events; and execution identity stayed bound
+across worker recovery and history replay. All four cases report bounded deadlines
+and verified lane teardown. The rerun used Platform
+`da937c5b08ac8c310d226b432c5c46f673699739`; its consumed `temporal_lane.py` hash
+matches the earlier run.
+
+This is local isolated-integration evidence. `live_acceptance` remains `not_run`;
+it does not replace the required Core CI run or the separate orchestration acceptance.
+
+The local orchestration workflow candidate is
+[`.github/workflows/orchestration-test.yml`](../.github/workflows/orchestration-test.yml).
+It keeps the existing isolated x64 `strix` labels and 10-minute limit, checks out
+the exact Platform revision above, verifies the pinned prepared artifacts and
+x64 builder archive, then invokes the four-contract harness once. Its entrypoint
+rejects missing case, readback, identity or teardown receipts. Positive and
+negative offline controls passed locally. The workflow remains un dispatched;
+this candidate is not orchestration acceptance evidence.
+
 # Core contract candidate: implementation evidence
 
 Prepared 2026-11-13 for independent review. This is an original dependency-free

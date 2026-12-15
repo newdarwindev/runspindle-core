@@ -7,7 +7,7 @@ import pathlib
 import subprocess
 import tarfile
 import uuid
-from typing import Any, cast
+from typing import Any, Callable, cast
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -17,11 +17,12 @@ def select(
     engine: str | None = None,
     *,
     require_image: bool = True,
+    command_runner: Callable[..., str] = subprocess.check_output,
 ) -> tuple[str, dict[str, str]]:
     pins = pins or json.loads((ROOT / "temporal/toolchain.json").read_text())
     engine = (
         engine
-        or subprocess.check_output(
+        or command_runner(
             ["docker", "info", "--format", "{{.OSType}} {{.Architecture}}"], text=True
         ).strip()
     )
@@ -94,7 +95,7 @@ def select(
         builder = dict(builder, builder_image_id=image)
     if not require_image:
         return key, cast(dict[str, str], builder)
-    observed = subprocess.check_output(
+    observed = command_runner(
         [
             "docker",
             "image",

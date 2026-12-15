@@ -1,0 +1,248 @@
+{
+  "status": "passed",
+  "evidence_class": "isolated_integration",
+  "checks": [
+    "concurrent_duplicate_same_job",
+    "offline_pin_zero_launch",
+    "delivery_conflict_denied",
+    "active_revision_denied",
+    "unknown_version_denied",
+    "fresh_worker_and_server_database_recovery",
+    "revoked_authority_no_effect",
+    "same_observed_native_identity",
+    "lost_reply_discover_before_retry",
+    "retried_duplicate_delivery_same_job_no_duplicate_effect",
+    "stale_cancel_denied",
+    "cancel_ack_not_terminal",
+    "completion_wins_cancel_race",
+    "next_revision_after_terminal",
+    "old_duplicate_original_binding",
+    "cancel_during_online_observation_zero_launch",
+    "history_records_online_reply_after_cancel_acceptance",
+    "real_history_replay_registry_and_operations",
+    "independent_launch_and_cancel_counts_and_order",
+    "replay_preserves_terminal_outcomes_and_bindings",
+    "history_activity_inputs_preserve_complete_execution_identity"
+  ],
+  "image_id": "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1",
+  "sdk_revision": "c675c32469af707e1c979a7b808c70b4a0608b82",
+  "source_hashes": {
+    "Cargo.toml": "1e260401f5940ad6842ae7c93b5aeca674754702299a127c5066d365583072ba",
+    "Cargo.lock": "5f87f4d4af8ba45a7d1744dcc075d7854b716b0b02f88a8e6f206a0692c65a9e",
+    "temporal/toolchain.json": "d768124d266e0e5e2a49731a0f20b0a4c5252fea6dfa9e31f2d50ed7c72f77f7",
+    "src/artifact.rs": "ec8ba59c519b0a845a207db455e8bbde94b8fcc8e48c83b0977be9b8edcf6de7",
+    "src/authenticated.rs": "6b2ea70beb7758abb35f015676fdd3f3fb81d58efa288520c010700410bc0884",
+    "src/authenticated_artifacts.rs": "b0a5c5e5f50909b1386550abad65da34c736a922ec78915a8dc849169ca41e6e",
+    "src/authenticated_delivery.rs": "9e0832794b7e229e37ae5928da751981468a11ddaf7ad24a1ed57ac75cbc3eab",
+    "src/authority.rs": "b346830a86a97a59e7b96e995d257eb63c3a9ca8ea18fc9d29b9b95565e995b9",
+    "src/bin/checkpoints/mod.rs": "a3078621891e89ad3514d456db345d4b232945c352141d14ca5c924a04652f14",
+    "src/bin/host_registry/mod.rs": "641ae7fb71f1d25c8fdca4869c8476934ed1fbd79d33119000455fea710318a0",
+    "src/bin/host_registry/tests.rs": "c1e30c30fef9db21e6ea2d227fb8781085ccb2c5082cec052d3d27d2fdfd9a4a",
+    "src/bin/smoke/mod.rs": "a9c75b6b28c95f9ec5ca226b12d89f6522e4e73b3a3b5245763fa33aa5605040",
+    "src/bin/synthetic_authority.rs": "2139b832b71b7d90136d7ed40de3db3232ee28775964242d36d4be781fc51e15",
+    "src/bin/temporal-runtime.rs": "c8927434e2575f432a51738f11ddce1e6ed7fb2e56ddfedafa30732ba31e28cc",
+    "src/browser_child_peer.rs": "222d4db41eaf8b363b17d9c8d2001983613d6df837fa3948bf5e710b405b7d5c",
+    "src/browser_chromium_fixture.rs": "bf55822561ce7ad4c0775245cbbd9442840d731784fdf6d145d3dda9ebe13e4f",
+    "src/browser_control.rs": "3aff3b8fd662e54f90a1cd85551ffeb82f94b41ffe6616f46f4e55eba289b28e",
+    "src/browser_effect_registry.rs": "eac099d8685cb190fdf7a432062c2676f0c302d0eef82363da49a095f692d255",
+    "src/browser_effect_wire.rs": "1bdeefe0fb7c05bdb72c7b21374a2946f311f039927c21be101be2faf2afc31b",
+    "src/browser_fixture_peer.rs": "6f1c13563f637e846e9fb30cdd1b2d0c86acc195c131f3d5a5a4d9f45c8e59a5",
+    "src/browser_runtime.rs": "28dab162c65ca7a0208585eb781b3415738a6af52d34ecea58dc63e83659903b",
+    "src/delivery_runtime.rs": "e1d364a052cb0701f785a19bd795eb96e18dddc8bac7d218cb75990ace03c4b7",
+    "src/durable.rs": "fe03401db4d947d6b4e079e1b23bb75d1a07477b1b3c3981f1522139a9fde938",
+    "src/envelope.rs": "37358cfda2699e7c0f08f64f7b50c83ab0cfbc197ba67079bf86f84ec1d3ddd0",
+    "src/identity.rs": "bb8b23a9a614a974c05a4f329d4e4da8565a28af6008a95e40591ced1ec9da25",
+    "src/integration.rs": "22fc4214a3a93d6974e68f55a61ae08b76e7950fd9c03a297b37a68083c989ad",
+    "src/intent.rs": "0a75cfd7b72e476dd0350662f1ce3983bfc6906cef7e6abdc228cd79a0b5dd59",
+    "src/intent_runtime.rs": "e1a79c9c9ad20d5bd104c2a5122d96e52be818559f0b1371f01f289696002cab",
+    "src/lib.rs": "b93726321e3576c2c21719b4ed8a42b787c4d16928d4dac5ff3eb684009567b9",
+    "src/outbox.rs": "8c6c68f0e8a4ebc1fe848d80b1a082453a269f910573b440b78b078d5d506d75",
+    "src/runtime.rs": "dc4e44227268249da6cac2db61809ede6e7938b709198d120e84758760adebe9",
+    "src/scoped_authenticated.rs": "b78cbb91eb510b514071690bd72e22687e6ab4d7a0c2a1dc776a875978644b39",
+    "src/scoped_authority.rs": "a894e05b721b752b882accbadc42393d2aac52afc5565325b0a9f5f210306a48",
+    "src/tether_wire.rs": "ddaf6213887a20d1bff6aa6a30acb1d8d6ed66c3d02934e77f562e4d1843f84d",
+    "tests/fixtures/browser_effect_peer.py": "c14e5f2a783ca33077d26980fba457b7319855acf8263ef8bd5a4b660887d7a8",
+    "tests/fixtures/browser_source_pin.json": "4dbe00b79d3a14d60b2f6337d209c510f2cd4d9ee0cf03fe1a8483dc5a98bd8e",
+    "tests/fixtures/browser_chromium_peer.py": "cb238b3f922fa5b44143a19d4ad18442f8218cf920e1d4ee42305b0380063ccb",
+    "tests/fixtures/browser_chromium_source_pin.json": "48cf77df54d451c5ff95b6b052a304ce1bfe1f92f62f37b71ff2fe67c5cea743"
+  },
+  "launch_count": 2,
+  "cancel_count": 1,
+  "race_observations": {
+    "before_release": {
+      "binding": {
+        "host_id": "offline-selected-host",
+        "lease_epoch": 1,
+        "operation_id": "race-operation",
+        "policy_revision": "policy-1",
+        "revision": 1,
+        "task_id": "task-race",
+        "workspace_id": "selected-workspace"
+      },
+      "cancellation": "requested",
+      "native_session_id": null,
+      "state": "scheduled"
+    },
+    "online_reply_after_release": {
+      "binding": {
+        "task_id": "task-race",
+        "revision": 1,
+        "operation_id": "race-operation",
+        "policy_revision": "policy-1",
+        "host_id": "offline-selected-host",
+        "workspace_id": "selected-workspace",
+        "lease_epoch": 1
+      },
+      "status": "online",
+      "native_session_id": null
+    },
+    "temporal_history_order": {
+      "cancel_update_accepted_event": 15,
+      "online_activity_completed_event": 18
+    }
+  },
+  "cleanup": "passed",
+  "live_acceptance": "not_run",
+  "boundary_matrix": {
+    "core": "real",
+    "temporal": "real_dev_database",
+    "host": "scripted_activity_peer",
+    "browser": "not_exercised",
+    "delivery": "not_exercised",
+    "provider": "not_exercised"
+  },
+  "core_temporal_contracts": {
+    "status": "passed",
+    "evidence_class": "isolated_integration",
+    "core_base_commit": "8fd353625fb7724ae0aadd4b6ff16a36b4b3c898",
+    "core_working_file_sha256": {
+      "tools/test_temporal_runtime.py": "6a1291b5b2831273ee933718c9ae31f5666d2fa05494987a853622d3617b5b20",
+      "tools/runtime_artifact.py": "680c0881987a5a43359838028d1d3d6eba410fa58a8ceeccb1c55c9b9ac2f701",
+      "tools/prepare_temporal_runtime.py": "1b2db2186a73267388d68a8ffc38f3ab83368d06c92c54d68adcc59154666b40",
+      "specs/runtime.md": "45f13eeda94e7ddffb1cc4a3ca9677249015937d4eeb207b4e08b5cbc0ed8883"
+    },
+    "platform_commit": "0ddfe78f45eaac4acd18f6525da28559cddf4909",
+    "platform_lane_sha256": "f8c2a6f698282fb1376f8fba236024d2140161bacb277d8849b45d2fa8d86cfb",
+    "platform_prepared_manifest_sha256": "f0dc8ca20763bc4020f784ec8178f08ff81c2238aa31b244154784c148d9ce56",
+    "candidate_manifest_sha256": "da4fc0c187bd0c5a525938ab1452bf31e2c8c8c6e4bf4edceaf282b793471ec7",
+    "image_id": "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1",
+    "builder_image_id": "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb",
+    "sdk_revision": "c675c32469af707e1c979a7b808c70b4a0608b82",
+    "builder_archive": {
+      "path": "/srv/builds/runspindle-fleet-input-cache-20261202/sha256/9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c",
+      "size_bytes": 621462027,
+      "sha256": "9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c",
+      "config_image_id": "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb",
+      "expected_size_bytes": 621462027,
+      "expected_sha256": "9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c",
+      "matches_core_94_receipt": true,
+      "core_94_receipt": "https://github.com/newdarwindev/runspindle-core/blob/d2755b2c8c24a75bc7b2830526e63b7081c0b3e3/docs/runtime-preparation-run-20261207.json",
+      "root_guest_image": false
+    },
+    "cases": [
+      {
+        "case": "retry",
+        "status": "passed",
+        "negative_control": "revoked authority caused zero new launch; conflicting binding denied",
+        "positive_control": "lost launch reply reconciled, then duplicate delivery retry returned original job",
+        "retry_status": "duplicate_delivery",
+        "retry_job_id": "job-f4024256651b43432a967e1f6e3da746952a8ac4df651c9ed0d48eee4bc70ec8",
+        "launch_count_before_and_after_recovery": 1,
+        "launch_count_after_duplicate_retry": 1,
+        "binding": {
+          "host_id": "offline-selected-host",
+          "lease_epoch": 1,
+          "operation_id": "operation-1",
+          "policy_revision": "policy-1",
+          "revision": 1,
+          "task_id": "task-1",
+          "workspace_id": "selected-workspace"
+        },
+        "deadline_seconds": 25,
+        "cleanup": "verified_at_lane_teardown",
+        "evidence_class": "real_temporal_with_scoped_synthetic_peer"
+      },
+      {
+        "case": "cancellation",
+        "status": "passed",
+        "negative_control": "stale binding rejected",
+        "positive_control": "exact binding accepted and reached observed terminal",
+        "accepted_cancel_effect_count": 1,
+        "pre_dispatch_orphan_launches": 0,
+        "deadline_seconds": 25,
+        "cleanup": "verified_at_lane_teardown",
+        "evidence_class": "real_temporal_with_scoped_synthetic_peer"
+      },
+      {
+        "case": "replay",
+        "status": "passed",
+        "positive_control": "all retained histories replayed and post-replay workflow snapshots matched pre-replay outcomes",
+        "negative_control": "independent peer ledger unchanged by replay",
+        "peer_event_count_before_replay": 33,
+        "peer_event_count_after_replay": 33,
+        "expected_and_observed_outcomes": {
+          "job-f4024256651b43432a967e1f6e3da746952a8ac4df651c9ed0d48eee4bc70ec8": "observed_completed",
+          "job-d03935fa233dd1ceb3052e72c36c5537f35eb04f7ed73e9764308a67f638b9d1": "observed_completed",
+          "job-484a6ab101ef828dedcc4a2962e929d0b063f07fb1bbfc90add35953ae27d93c": "observed_cancelled"
+        },
+        "deadline_seconds": 40,
+        "cleanup": "verified_at_lane_teardown",
+        "evidence_class": "real_temporal_with_scoped_synthetic_peer"
+      },
+      {
+        "case": "identity",
+        "status": "passed",
+        "positive_control": "native session and full binding survived worker recovery, history inputs, and replay readbacks",
+        "negative_control": "conflicting host binding rejected",
+        "binding": {
+          "host_id": "offline-selected-host",
+          "lease_epoch": 1,
+          "operation_id": "operation-1",
+          "policy_revision": "policy-1",
+          "revision": 1,
+          "task_id": "task-1",
+          "workspace_id": "selected-workspace"
+        },
+        "history_bindings": {
+          "job-f4024256651b43432a967e1f6e3da746952a8ac4df651c9ed0d48eee4bc70ec8": {
+            "task_id": "task-1",
+            "revision": 1,
+            "operation_id": "operation-1",
+            "policy_revision": "policy-1",
+            "host_id": "offline-selected-host",
+            "workspace_id": "selected-workspace",
+            "lease_epoch": 1
+          },
+          "job-d03935fa233dd1ceb3052e72c36c5537f35eb04f7ed73e9764308a67f638b9d1": {
+            "task_id": "task-1",
+            "revision": 2,
+            "operation_id": "operation-2",
+            "policy_revision": "policy-1",
+            "host_id": "offline-selected-host",
+            "workspace_id": "selected-workspace",
+            "lease_epoch": 1
+          },
+          "job-484a6ab101ef828dedcc4a2962e929d0b063f07fb1bbfc90add35953ae27d93c": {
+            "task_id": "task-race",
+            "revision": 1,
+            "operation_id": "race-operation",
+            "policy_revision": "policy-1",
+            "host_id": "offline-selected-host",
+            "workspace_id": "selected-workspace",
+            "lease_epoch": 1
+          }
+        },
+        "post_replay_snapshots_equal": true,
+        "deadline_seconds": 40,
+        "cleanup": "verified_at_lane_teardown",
+        "evidence_class": "real_temporal_with_scoped_synthetic_peer"
+      }
+    ],
+    "live_acceptance": "not_run",
+    "boundary_matrix": {
+      "core": "real",
+      "temporal": "real_dev_database",
+      "peer": "scoped_synthetic"
+    }
+  }
+}
