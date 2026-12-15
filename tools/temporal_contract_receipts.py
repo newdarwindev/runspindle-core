@@ -54,7 +54,9 @@ def observed_history_binding(
         if not complete_binding(binding):
             raise ValueError("observed history execution identity is incomplete")
         if binding != expected:
-            raise ValueError("observed history execution identity differs from admission")
+            raise ValueError(
+                "observed history execution identity differs from admission"
+            )
         observed.append(binding)
     if any(binding != observed[0] for binding in observed[1:]):
         raise ValueError("effect-port history inputs disagree on execution identity")

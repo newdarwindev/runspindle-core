@@ -337,24 +337,38 @@ def prepare(
         # Resolve a local tag only after select() verified the immutable image ID.
         tags = json.loads(
             subprocess.check_output(
-                ["docker", "image", "inspect", builder, "--format", "{{json .RepoTags}}"],
+                [
+                    "docker",
+                    "image",
+                    "inspect",
+                    builder,
+                    "--format",
+                    "{{json .RepoTags}}",
+                ],
                 text=True,
             )
         )
         runtime_base = next((tag for tag in tags if tag), None)
         if runtime_base is None:
-            raise RuntimeError("verified x64 builder has no local tag for offline image build")
+            raise RuntimeError(
+                "verified x64 builder has no local tag for offline image build"
+            )
         tagged_id = subprocess.check_output(
-            ["docker", "image", "inspect", runtime_base, "--format", "{{.Id}}"], text=True
+            ["docker", "image", "inspect", runtime_base, "--format", "{{.Id}}"],
+            text=True,
         ).strip()
         if tagged_id != builder:
-            raise RuntimeError("local builder tag no longer resolves to the verified image ID")
+            raise RuntimeError(
+                "local builder tag no longer resolves to the verified image ID"
+            )
     else:
         runtime_base = pins["rust_image"]
     dockerfile.write_text(
         f'FROM {runtime_base}\n{labels}COPY temporal-runtime /usr/local/bin/temporal-runtime\nCOPY notices /third-party-notices\nCOPY runtime-dependencies.json /third-party-notices/inventory.json\nENTRYPOINT ["/usr/local/bin/temporal-runtime"]\n'
     )
-    runtime_tag = os.environ.get("RUNSPINDLE_RUNTIME_IMAGE_TAG", "runspindle-core-runtime:prepared")
+    runtime_tag = os.environ.get(
+        "RUNSPINDLE_RUNTIME_IMAGE_TAG", "runspindle-core-runtime:prepared"
+    )
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", runtime_tag):
         raise RuntimeError("invalid prepared runtime image tag")
     run(

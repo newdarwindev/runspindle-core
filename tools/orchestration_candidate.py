@@ -14,8 +14,9 @@ import tempfile
 import time
 import uuid
 from collections import Counter
-from typing import Any
-try:
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING or __package__:
     from tools.temporal_local_no_rebuild import (
         LocalNoRebuildError,
         remaining_seconds,
@@ -25,7 +26,7 @@ try:
         verify_core_candidate_parent,
         verify_temporal_inputs,
     )
-except ModuleNotFoundError:
+else:
     from temporal_local_no_rebuild import (
         LocalNoRebuildError,
         remaining_seconds,
@@ -38,15 +39,21 @@ except ModuleNotFoundError:
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLATFORM_COMMIT = "da937c5b08ac8c310d226b432c5c46f673699739"
-PLATFORM_LANE_SHA256 = "f8c2a6f698282fb1376f8fba236024d2140161bacb277d8849b45d2fa8d86cfb"
+PLATFORM_LANE_SHA256 = (
+    "f8c2a6f698282fb1376f8fba236024d2140161bacb277d8849b45d2fa8d86cfb"
+)
 PLATFORM_PREPARED = pathlib.Path(
     "/srv/builds/cargo/runspindle-h02-runtime-candidate-20261207/platform-prepared-amd64"
 )
-PLATFORM_PREPARED_SHA256 = "f0dc8ca20763bc4020f784ec8178f08ff81c2238aa31b244154784c148d9ce56"
+PLATFORM_PREPARED_SHA256 = (
+    "f0dc8ca20763bc4020f784ec8178f08ff81c2238aa31b244154784c148d9ce56"
+)
 CORE_PREPARED = pathlib.Path(
     "/srv/builds/cargo/core-temporal-contracts-20261209/prepared"
 )
-CORE_MANIFEST_SHA256 = "da4fc0c187bd0c5a525938ab1452bf31e2c8c8c6e4bf4edceaf282b793471ec7"
+CORE_MANIFEST_SHA256 = (
+    "da4fc0c187bd0c5a525938ab1452bf31e2c8c8c6e4bf4edceaf282b793471ec7"
+)
 BUILDER_ARCHIVE = pathlib.Path(
     "/srv/builds/runspindle-fleet-input-cache-20261202/sha256/"
     "9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c"
@@ -93,10 +100,14 @@ def read_event_receipt(path: pathlib.Path) -> list[dict[str, Any]]:
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
-            events.append({"type": "receipt_parse_error", "status": "failed", "line": line_number})
+            events.append(
+                {"type": "receipt_parse_error", "status": "failed", "line": line_number}
+            )
             continue
         if not isinstance(event, dict):
-            events.append({"type": "receipt_parse_error", "status": "failed", "line": line_number})
+            events.append(
+                {"type": "receipt_parse_error", "status": "failed", "line": line_number}
+            )
         else:
             events.append(event)
     return events
@@ -109,24 +120,49 @@ def require_file(path: pathlib.Path, expected_sha256: str, label: str) -> None:
         raise RuntimeError(f"{label} digest mismatch: {path}")
 
 
-def run_before_deadline(command: list[str], deadline: float, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+def run_before_deadline(
+    command: list[str], deadline: float, **kwargs: Any
+) -> subprocess.CompletedProcess[str]:
     timeout = min(float(kwargs.pop("timeout", 30)), remaining_seconds(deadline))
     return subprocess.run(command, timeout=timeout, **kwargs)
 
 
-def check_output_before_deadline(command: list[str], deadline: float, **kwargs: Any) -> str:
-    result = run_before_deadline(command, deadline, capture_output=True, check=True, **kwargs)
+def check_output_before_deadline(
+    command: list[str], deadline: float, **kwargs: Any
+) -> str:
+    result = run_before_deadline(
+        command, deadline, capture_output=True, check=True, **kwargs
+    )
     return result.stdout
 
 
-def preflight(platform: pathlib.Path, *, deadline: float | None = None, local_no_rebuild: bool = False) -> dict[str, Any]:
-    run = (lambda command, **kw: subprocess.run(command, **kw)) if deadline is None else (lambda command, **kw: run_before_deadline(command, deadline, **kw))
-    check_output = subprocess.check_output if deadline is None else (lambda command, **kw: check_output_before_deadline(command, deadline, **kw))
+def preflight(
+    platform: pathlib.Path,
+    *,
+    deadline: float | None = None,
+    local_no_rebuild: bool = False,
+) -> dict[str, Any]:
+    run = (
+        (lambda command, **kw: subprocess.run(command, **kw))
+        if deadline is None
+        else (lambda command, **kw: run_before_deadline(command, deadline, **kw))
+    )
+    check_output = (
+        subprocess.check_output
+        if deadline is None
+        else (
+            lambda command, **kw: check_output_before_deadline(command, deadline, **kw)
+        )
+    )
     platform = platform.resolve(strict=True)
-    observed_commit = check_output(["git", "-C", str(platform), "rev-parse", "HEAD"], text=True).strip()
+    observed_commit = check_output(
+        ["git", "-C", str(platform), "rev-parse", "HEAD"], text=True
+    ).strip()
     if observed_commit != PLATFORM_COMMIT:
         raise RuntimeError("Platform checkout is not the approved exact main revision")
-    require_file(platform / "tools/temporal_lane.py", PLATFORM_LANE_SHA256, "Platform lane")
+    require_file(
+        platform / "tools/temporal_lane.py", PLATFORM_LANE_SHA256, "Platform lane"
+    )
     require_file(
         PLATFORM_PREPARED / "prepared.json",
         PLATFORM_PREPARED_SHA256,
@@ -147,7 +183,10 @@ def preflight(platform: pathlib.Path, *, deadline: float | None = None, local_no
     key, builder = select(require_image=True, command_runner=check_output)
     if key != "linux/x86_64":
         raise RuntimeError(f"candidate requires native x64 builder, found {key}")
-    if builder["builder_image_id"] != "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb":
+    if (
+        builder["builder_image_id"]
+        != "sha256:58997199116d9c2d765803753fce17a910d9b1c0f92b8c1519b5e9f64d1dbdcb"
+    ):
         raise RuntimeError("builder image ID differs from Core #94 receipt")
     manifest = validate(
         ROOT,
@@ -157,7 +196,10 @@ def preflight(platform: pathlib.Path, *, deadline: float | None = None, local_no
         inspect_image=not local_no_rebuild,
         inspect_binary=not local_no_rebuild,
     )
-    if manifest["image_id"] != "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1":
+    if (
+        manifest["image_id"]
+        != "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1"
+    ):
         raise RuntimeError("Core runtime candidate image ID changed")
     return {
         "status": "passed",
@@ -176,7 +218,9 @@ def preflight(platform: pathlib.Path, *, deadline: float | None = None, local_no
     }
 
 
-def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild: bool = False) -> list[dict[str, Any]]:
+def verify_harness(
+    report: dict[str, Any], core_commit: str, *, local_no_rebuild: bool = False
+) -> list[dict[str, Any]]:
     if report.get("status") != "passed" or report.get("cleanup") != "passed":
         raise RuntimeError("harness status or lane cleanup receipt failed")
     if report.get("live_acceptance") != "not_run":
@@ -193,10 +237,13 @@ def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild
         if (
             not isinstance(local, dict)
             or local.get("status") != "passed"
-            or local.get("policy_qualification") != "not_claimed; Platform remains linux/arm64-only"
+            or local.get("policy_qualification")
+            != "not_claimed; Platform remains linux/arm64-only"
             or local.get("live_acceptance") != "not_run"
         ):
-            raise RuntimeError("local no-rebuild receipt or qualification boundary is invalid")
+            raise RuntimeError(
+                "local no-rebuild receipt or qualification boundary is invalid"
+            )
         try:
             validate_no_rebuild_events(local.get("events", []))
         except LocalNoRebuildError as exc:
@@ -208,9 +255,16 @@ def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild
     if core.get("platform_prepared_manifest_sha256") != PLATFORM_PREPARED_SHA256:
         raise RuntimeError("harness Platform prepared digest differs from the pin")
     if core.get("candidate_manifest_sha256") != CORE_MANIFEST_SHA256:
-        raise RuntimeError("harness Core candidate manifest digest differs from the pin")
-    if core.get("image_id") != "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1":
-        raise RuntimeError("harness Core runtime image differs from the pinned candidate")
+        raise RuntimeError(
+            "harness Core candidate manifest digest differs from the pin"
+        )
+    if (
+        core.get("image_id")
+        != "sha256:e4877c46237ac3a904015d41412ec982771d38e36b95d5105b9acf423d29c4c1"
+    ):
+        raise RuntimeError(
+            "harness Core runtime image differs from the pinned candidate"
+        )
     archive = core.get("builder_archive", {})
     if (
         archive.get("size_bytes") != BUILDER_BYTES
@@ -240,11 +294,14 @@ def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild
         if not isinstance(case.get("deadline_seconds"), int) or not (
             1 <= case["deadline_seconds"] <= 60
         ):
-            raise RuntimeError(f"{case.get('case')} deadline receipt is missing or too large")
+            raise RuntimeError(
+                f"{case.get('case')} deadline receipt is missing or too large"
+            )
     retry = next(c for c in cases if c["case"] == "retry")
-    if retry.get("launch_count_before_and_after_recovery") != 1 or retry.get(
-        "launch_count_after_duplicate_retry"
-    ) != 1:
+    if (
+        retry.get("launch_count_before_and_after_recovery") != 1
+        or retry.get("launch_count_after_duplicate_retry") != 1
+    ):
         raise RuntimeError("retry no-duplicate-effect readback failed")
     cancellation = next(c for c in cases if c["case"] == "cancellation")
     if cancellation.get("pre_dispatch_orphan_launches") != 0:
@@ -267,9 +324,7 @@ def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild
         not isinstance(outcomes, dict)
         or len(outcomes) != 3
         or Counter(outcomes.values())
-        != Counter(
-            ["observed_completed", "observed_completed", "observed_cancelled"]
-        )
+        != Counter(["observed_completed", "observed_completed", "observed_cancelled"])
     ):
         raise RuntimeError("replay terminal outcome readback differs from expectation")
     identity = next(c for c in cases if c["case"] == "identity")
@@ -289,7 +344,10 @@ def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild
     ):
         raise RuntimeError("execution identity/replay readback is missing")
     sys.path.insert(0, str(ROOT))
-    from tools.temporal_contract_receipts import complete_binding, equal_complete_bindings
+    from tools.temporal_contract_receipts import (
+        complete_binding,
+        equal_complete_bindings,
+    )
 
     for binding in histories.values():
         if not complete_binding(binding):
@@ -306,7 +364,7 @@ def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild
         ("task-1", 2, "operation-2"): "observed_completed",
         ("task-race", 1, "race-operation"): "observed_cancelled",
     }
-    observed_history = Counter()
+    observed_history: Counter[tuple[str, int, str]] = Counter()
     for workflow_id, binding in histories.items():
         identity_key = (
             binding["task_id"],
@@ -318,7 +376,9 @@ def verify_harness(report: dict[str, Any], core_commit: str, *, local_no_rebuild
             raise RuntimeError("replay outcome is not bound to its execution identity")
         observed_history[identity_key] += 1
     if observed_history != Counter(expected_history.keys()):
-        raise RuntimeError("history bindings do not cover each expected workflow revision")
+        raise RuntimeError(
+            "history bindings do not cover each expected workflow revision"
+        )
     try:
         equal_complete_bindings(retry.get("binding"), identity.get("binding"))
     except ValueError as exc:
@@ -339,12 +399,22 @@ def run_fixture_supervisor(mode: str, marker_path: pathlib.Path) -> int:
         code = "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(10)"
         deadline, grace, final_wait = time.monotonic() + 0.15, 0.1, 0.2
     result = supervise_process_group(
-        [sys.executable, "-c", code], deadline=deadline,
-        cleanup_grace=grace, final_wait=final_wait,
+        [sys.executable, "-c", code],
+        deadline=deadline,
+        cleanup_grace=grace,
+        final_wait=final_wait,
     )
-    expected = {"positive": "completed", "timeout": "deadline_expired", "stubborn": "failed_cleanup_fallback"}[mode]
-    record = {"fixture_mode": mode, "expected": expected, "observed": result,
-              "cleanup_receipt": marker_path.read_text() if marker_path.exists() else None}
+    expected = {
+        "positive": "completed",
+        "timeout": "deadline_expired",
+        "stubborn": "failed_cleanup_fallback",
+    }[mode]
+    record = {
+        "fixture_mode": mode,
+        "expected": expected,
+        "observed": result,
+        "cleanup_receipt": marker_path.read_text() if marker_path.exists() else None,
+    }
     print(json.dumps(record, sort_keys=True))
     if result.get("status") != expected:
         return 1
@@ -367,17 +437,33 @@ def main() -> int:
     parser.add_argument("--platform", type=pathlib.Path)
     parser.add_argument("--report", type=pathlib.Path)
     parser.add_argument("--preflight-only", action="store_true")
-    parser.add_argument("--local-no-rebuild", action="store_true", help="local-only, exact pinned image reuse; never enabled by default CI")
-    parser.add_argument("--prior-local-receipt", type=pathlib.Path, help="exact prior offline receipt anchoring the prepared image inputs")
-    parser.add_argument("--fixture-supervisor", choices=("positive", "timeout", "stubborn"), help="exercise only process supervision with an inert Python child")
-    parser.add_argument("--fixture-marker", type=pathlib.Path, help="temporary fixture receipt path")
+    parser.add_argument(
+        "--local-no-rebuild",
+        action="store_true",
+        help="local-only, exact pinned image reuse; never enabled by default CI",
+    )
+    parser.add_argument(
+        "--prior-local-receipt",
+        type=pathlib.Path,
+        help="exact prior offline receipt anchoring the prepared image inputs",
+    )
+    parser.add_argument(
+        "--fixture-supervisor",
+        choices=("positive", "timeout", "stubborn"),
+        help="exercise only process supervision with an inert Python child",
+    )
+    parser.add_argument(
+        "--fixture-marker", type=pathlib.Path, help="temporary fixture receipt path"
+    )
     args = parser.parse_args()
     if args.fixture_supervisor:
         if args.fixture_marker is None:
             parser.error("--fixture-supervisor requires --fixture-marker")
         return run_fixture_supervisor(args.fixture_supervisor, args.fixture_marker)
     if args.platform is None or args.report is None:
-        parser.error("--platform and --report are required outside fixture-supervisor mode")
+        parser.error(
+            "--platform and --report are required outside fixture-supervisor mode"
+        )
     local_deadline = time.monotonic() + 600 if args.local_no_rebuild else None
     event_receipt = args.report.with_suffix(args.report.suffix + ".events.jsonl")
     receipt: dict[str, Any] = {
@@ -389,31 +475,57 @@ def main() -> int:
     }
     try:
         receipt["core_commit"] = (
-            check_output_before_deadline(["git", "-C", str(ROOT), "rev-parse", "HEAD"], local_deadline, text=True).strip()
+            check_output_before_deadline(
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD"], local_deadline, text=True
+            ).strip()
             if local_deadline is not None
-            else subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+            else subprocess.check_output(
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+            ).strip()
         )
-        if args.local_no_rebuild:
+        if local_deadline is not None:
             if args.preflight_only:
-                raise RuntimeError("local no-rebuild fixture mode cannot be combined with preflight-only")
-            if os.environ.get("CI", "").lower() == "true" or os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+                raise RuntimeError(
+                    "local no-rebuild fixture mode cannot be combined with preflight-only"
+                )
+            if (
+                os.environ.get("CI", "").lower() == "true"
+                or os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+            ):
                 raise RuntimeError("local no-rebuild mode is disabled in CI")
             if os.environ.get("RUNSPINDLE_TEMPORAL_RETAIN", "0") != "0":
-                raise RuntimeError("local no-rebuild mode requires diagnostics retention to remain disabled")
+                raise RuntimeError(
+                    "local no-rebuild mode requires diagnostics retention to remain disabled"
+                )
             if args.prior_local_receipt is None:
-                raise RuntimeError("local no-rebuild mode requires the exact prior local receipt")
-            verify_core_candidate_parent(ROOT, runner=(lambda command, **kw: run_before_deadline(command, local_deadline, **kw)))
+                raise RuntimeError(
+                    "local no-rebuild mode requires the exact prior local receipt"
+                )
+            verify_core_candidate_parent(
+                ROOT,
+                runner=(
+                    lambda command, **kw: run_before_deadline(
+                        command, local_deadline, **kw
+                    )
+                ),
+            )
             if args.report.exists() or event_receipt.exists():
                 raise RuntimeError("local report or event receipt already exists")
         receipt["preflight"] = preflight(
-            args.platform, deadline=local_deadline, local_no_rebuild=args.local_no_rebuild
+            args.platform,
+            deadline=local_deadline,
+            local_no_rebuild=args.local_no_rebuild,
         )
-        if args.local_no_rebuild:
+        if local_deadline is not None:
             receipt["local_no_rebuild_preflight"] = verify_temporal_inputs(
                 args.platform,
                 PLATFORM_PREPARED,
                 args.prior_local_receipt,
-                runner=(lambda command, **kw: run_before_deadline(command, local_deadline, **kw)),
+                runner=(
+                    lambda command, **kw: run_before_deadline(
+                        command, local_deadline, **kw
+                    )
+                ),
             )
         if args.preflight_only:
             receipt["status"] = "passed"
@@ -454,11 +566,17 @@ def main() -> int:
                         uuid.uuid4().hex,
                     ]
                 )
-            if args.local_no_rebuild:
+            if local_deadline is not None:
                 supervised = run_after_verified_preflight(
                     lambda: verify_temporal_inputs(
-                        args.platform, PLATFORM_PREPARED, args.prior_local_receipt,
-                        runner=(lambda command, **kw: run_before_deadline(command, local_deadline, **kw)),
+                        args.platform,
+                        PLATFORM_PREPARED,
+                        args.prior_local_receipt,
+                        runner=(
+                            lambda command, **kw: run_before_deadline(
+                                command, local_deadline, **kw
+                            )
+                        ),
                     ),
                     lambda _: supervise_process_group(command, deadline=local_deadline),
                 )
@@ -467,15 +585,21 @@ def main() -> int:
                 if supervised.get("status") != "completed" or completed_returncode != 0:
                     receipt["harness_exit_code"] = completed_returncode
                     if event_receipt.is_file():
-                        receipt["local_no_rebuild_events"] = read_event_receipt(event_receipt)
-                    raise RuntimeError("supervised Temporal contract harness failed or timed out")
+                        receipt["local_no_rebuild_events"] = read_event_receipt(
+                            event_receipt
+                        )
+                    raise RuntimeError(
+                        "supervised Temporal contract harness failed or timed out"
+                    )
             else:
                 completed = subprocess.run(command, check=False)
                 completed_returncode = completed.returncode
             if not args.local_no_rebuild and completed_returncode != 0:
                 raise RuntimeError("real Temporal contract harness failed")
             harness = json.loads(harness_report.read_text())
-        cases = verify_harness(harness, receipt["core_commit"], local_no_rebuild=args.local_no_rebuild)
+        cases = verify_harness(
+            harness, receipt["core_commit"], local_no_rebuild=args.local_no_rebuild
+        )
         receipt.update(
             {
                 "status": "passed",
@@ -499,7 +623,11 @@ def main() -> int:
         return 0
     except (Exception, KeyboardInterrupt) as exc:
         receipt["failure"] = f"{type(exc).__name__}: {exc}"
-        if args.local_no_rebuild and event_receipt.is_file() and "local_no_rebuild_events" not in receipt:
+        if (
+            args.local_no_rebuild
+            and event_receipt.is_file()
+            and "local_no_rebuild_events" not in receipt
+        ):
             receipt["local_no_rebuild_events"] = read_event_receipt(event_receipt)
         try:
             write_receipt(args.report, receipt)

@@ -94,13 +94,25 @@ def validate(
             "org.runspindle.binary_sha256": declared["binary_sha256"],
             "org.runspindle.cargo_lock_sha256": source_hashes["Cargo.lock"],
         }
-        if metadata["Id"] != image or any(labels.get(k) != v for k, v in expected.items()):
+        if metadata["Id"] != image or any(
+            labels.get(k) != v for k, v in expected.items()
+        ):
             raise RuntimeError("prepared image ID or source/binary labels mismatch")
     if inspect_binary:
         container = f"runspindle-core-inspect-{uuid.uuid4().hex}"
         try:
             runner(
-                ["docker", "create", "--pull", "never", "--network", "none", "--name", container, image],
+                [
+                    "docker",
+                    "create",
+                    "--pull",
+                    "never",
+                    "--network",
+                    "none",
+                    "--name",
+                    container,
+                    image,
+                ],
                 check=True,
                 capture_output=True,
                 timeout=30,
@@ -108,16 +120,34 @@ def validate(
             with tempfile.TemporaryDirectory(prefix="core-binary-inspect-") as tmp:
                 path = pathlib.Path(tmp) / "temporal-runtime"
                 runner(
-                    ["docker", "cp", f"{container}:/usr/local/bin/temporal-runtime", str(path)],
+                    [
+                        "docker",
+                        "cp",
+                        f"{container}:/usr/local/bin/temporal-runtime",
+                        str(path),
+                    ],
                     check=True,
                     capture_output=True,
                     timeout=30,
                 )
-                if hashlib.sha256(path.read_bytes()).hexdigest() != declared["binary_sha256"]:
+                if (
+                    hashlib.sha256(path.read_bytes()).hexdigest()
+                    != declared["binary_sha256"]
+                ):
                     raise RuntimeError("actual prepared executable bytes mismatch")
         finally:
-            runner(["docker", "rm", "-f", container], capture_output=True, check=True, timeout=30)
-            absent = runner(["docker", "inspect", container], capture_output=True, timeout=30, check=False)
+            runner(
+                ["docker", "rm", "-f", container],
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+            absent = runner(
+                ["docker", "inspect", container],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
             if absent.returncode == 0:
                 raise RuntimeError("binary inspection container leaked")
     return cast(dict[str, Any], manifest)

@@ -6,7 +6,7 @@ import copy
 import json
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from tools.orchestration_candidate import verify_harness
 from tools.temporal_contract_receipts import (
@@ -16,10 +16,15 @@ from tools.temporal_contract_receipts import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL_RECEIPT = ROOT / "docs/core-temporal-contracts-local-20261209-platform-da937c5.json"
+ORIGINAL_RECEIPT = (
+    ROOT / "docs/core-temporal-contracts-local-20261209-platform-da937c5.json"
+)
 
 
 class TemporalReceiptValidationTests(unittest.TestCase):
+    original: ClassVar[dict[str, Any]]
+    core_commit: ClassVar[str]
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.original = json.loads(ORIGINAL_RECEIPT.read_text())
@@ -48,7 +53,8 @@ class TemporalReceiptValidationTests(unittest.TestCase):
     def test_extra_retry_effect_and_failed_teardown_remain_rejected(self) -> None:
         report = copy.deepcopy(self.original)
         retry = next(
-            c for c in report["core_temporal_contracts"]["cases"]
+            c
+            for c in report["core_temporal_contracts"]["cases"]
             if c["case"] == "retry"
         )
         retry["launch_count_after_duplicate_retry"] += 1
@@ -66,7 +72,8 @@ class TemporalReceiptValidationTests(unittest.TestCase):
             with self.subTest(field=field):
                 report = copy.deepcopy(self.original)
                 replay = next(
-                    c for c in report["core_temporal_contracts"]["cases"]
+                    c
+                    for c in report["core_temporal_contracts"]["cases"]
                     if c["case"] == "replay"
                 )
                 replay.pop(field)
@@ -74,7 +81,8 @@ class TemporalReceiptValidationTests(unittest.TestCase):
 
         report = copy.deepcopy(self.original)
         replay = next(
-            c for c in report["core_temporal_contracts"]["cases"]
+            c
+            for c in report["core_temporal_contracts"]["cases"]
             if c["case"] == "replay"
         )
         replay["peer_event_count_after_replay"] += 1
@@ -82,7 +90,8 @@ class TemporalReceiptValidationTests(unittest.TestCase):
 
         report = copy.deepcopy(self.original)
         replay = next(
-            c for c in report["core_temporal_contracts"]["cases"]
+            c
+            for c in report["core_temporal_contracts"]["cases"]
             if c["case"] == "replay"
         )
         replay["peer_event_count_before_replay"] = True
@@ -96,7 +105,11 @@ class TemporalReceiptValidationTests(unittest.TestCase):
         self.rejects(report)
 
         report = copy.deepcopy(self.original)
-        replay = next(c for c in report["core_temporal_contracts"]["cases"] if c["case"] == "replay")
+        replay = next(
+            c
+            for c in report["core_temporal_contracts"]["cases"]
+            if c["case"] == "replay"
+        )
         replay["expected_and_observed_outcomes"].pop(
             next(iter(replay["expected_and_observed_outcomes"]))
         )
@@ -104,7 +117,8 @@ class TemporalReceiptValidationTests(unittest.TestCase):
 
         report = copy.deepcopy(self.original)
         identity = next(
-            c for c in report["core_temporal_contracts"]["cases"]
+            c
+            for c in report["core_temporal_contracts"]["cases"]
             if c["case"] == "identity"
         )
         histories = identity["history_bindings"]
@@ -114,11 +128,13 @@ class TemporalReceiptValidationTests(unittest.TestCase):
 
         report = copy.deepcopy(self.original)
         replay = next(
-            c for c in report["core_temporal_contracts"]["cases"]
+            c
+            for c in report["core_temporal_contracts"]["cases"]
             if c["case"] == "replay"
         )
         identity = next(
-            c for c in report["core_temporal_contracts"]["cases"]
+            c
+            for c in report["core_temporal_contracts"]["cases"]
             if c["case"] == "identity"
         )
         outcomes = replay["expected_and_observed_outcomes"]
@@ -133,18 +149,22 @@ class TemporalReceiptValidationTests(unittest.TestCase):
             with self.subTest(field=field):
                 report = copy.deepcopy(self.original)
                 identity = next(
-                    c for c in report["core_temporal_contracts"]["cases"]
+                    c
+                    for c in report["core_temporal_contracts"]["cases"]
                     if c["case"] == "identity"
                 )
                 binding = next(iter(identity["history_bindings"].values()))
                 binding[field] = value
                 self.rejects(report)
 
-    def test_retry_and_identity_bindings_must_be_present_complete_and_equal(self) -> None:
+    def test_retry_and_identity_bindings_must_be_present_complete_and_equal(
+        self,
+    ) -> None:
         for case_name in ("retry", "identity"):
             report = copy.deepcopy(self.original)
             case = next(
-                c for c in report["core_temporal_contracts"]["cases"]
+                c
+                for c in report["core_temporal_contracts"]["cases"]
                 if c["case"] == case_name
             )
             case.pop("binding")
@@ -152,7 +172,8 @@ class TemporalReceiptValidationTests(unittest.TestCase):
 
         report = copy.deepcopy(self.original)
         identity = next(
-            c for c in report["core_temporal_contracts"]["cases"]
+            c
+            for c in report["core_temporal_contracts"]["cases"]
             if c["case"] == "identity"
         )
         identity["binding"].pop("revision")
@@ -162,18 +183,23 @@ class TemporalReceiptValidationTests(unittest.TestCase):
             with self.subTest(field=field):
                 report = copy.deepcopy(self.original)
                 identity = next(
-                    c for c in report["core_temporal_contracts"]["cases"]
+                    c
+                    for c in report["core_temporal_contracts"]["cases"]
                     if c["case"] == "identity"
                 )
                 identity["binding"][field] = value
                 self.rejects(report)
 
-    def test_observed_history_binding_requires_and_records_all_seven_fields(self) -> None:
+    def test_observed_history_binding_requires_and_records_all_seven_fields(
+        self,
+    ) -> None:
         identity = self.original["core_temporal_contracts"]["cases"][-1]
         expected = copy.deepcopy(identity["binding"])
         call = {"action": "observe_host", "admission": copy.deepcopy(expected)}
         self.assertEqual(observed_history_binding(expected, [call]), expected)
-        self.assertEqual(set(observed_history_binding(expected, [call])), set(IDENTITY_FIELDS))
+        self.assertEqual(
+            set(observed_history_binding(expected, [call])), set(IDENTITY_FIELDS)
+        )
 
         for field in ("revision", "policy_revision"):
             with self.subTest(missing=field):
