@@ -1,5 +1,6 @@
 import contextlib
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -78,13 +79,20 @@ class AuthenticatedMutationShardsTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 harness.verify_shards(bad, SOURCE)
 
-    def test_shard_runs_full_baseline_before_its_cases(self) -> None:
-        calls: list[tuple[Path, str | None]] = []
+    def test_shard_reuses_one_private_source_tree_and_cleans_only_baseline(
+        self,
+    ) -> None:
+        calls: list[tuple[Path, str | None, bool]] = []
 
         def run_case(
-            _target: object, _builder: object, source: Path, case: str | None
+            source: Path,
+            _target: object,
+            _builder: object,
+            case: str | None,
+            *,
+            clean: bool = False,
         ) -> subprocess.CompletedProcess[str]:
-            calls.append((source, case))
+            calls.append((source, case, clean))
             if case is None:
                 all_pass = "\n".join(
                     f"test {name} ... ok" for name in harness.baseline_cases()
@@ -110,11 +118,52 @@ class AuthenticatedMutationShardsTest(unittest.TestCase):
             receipt = harness.run_mutations(1)
         self.assertIsNone(calls[0][1])
         self.assertEqual(
-            [case for _, case in calls[1:]],
+            [case for _, case, _ in calls[1:]],
             [case for _, case, _ in harness.selected_mutations(1)],
         )
-        self.assertTrue(all(source != calls[0][0] for source, _ in calls[1:]))
+        self.assertTrue(all(source == calls[0][0] for source, _, _ in calls))
+        self.assertEqual([clean for _, _, clean in calls], [True, False, False])
         self.assertEqual(receipt, self.recorded_shards()[0])
+
+    def test_mutant_source_writes_advance_cargo_freshness(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "authenticated_artifacts.rs"
+            harness.write_source(source, "baseline")
+            baseline_mtime = source.stat().st_mtime_ns
+
+            harness.write_source(source, "mutant")
+
+            self.assertGreater(source.stat().st_mtime_ns, baseline_mtime)
+            self.assertEqual(source.read_text(), "mutant")
+
+    def test_mutant_case_runs_cargo_test_without_cleaning_the_shared_target(
+        self,
+    ) -> None:
+        expected = subprocess.CompletedProcess([], 0, "ok", "")
+        with patch.object(harness, "container_run", return_value=expected) as run:
+            result = harness.run_case(Path("/source"), Path("/target"), {}, "case")
+
+        self.assertIs(result, expected)
+        self.assertEqual(run.call_count, 1)
+        command = run.call_args.args[3]
+        self.assertEqual(command[:2], ["cargo", "test"])
+        self.assertIn("case", command)
+        self.assertEqual(run.call_args.args[4], harness.MUTANT_TIMEOUT_SECONDS)
+
+    def test_baseline_cleans_target_before_running_cargo_test(self) -> None:
+        expected = subprocess.CompletedProcess([], 0, "ok", "")
+        with patch.object(harness, "container_run", return_value=expected) as run:
+            result = harness.run_case(
+                Path("/source"), Path("/target"), {}, None, clean=True
+            )
+
+        self.assertIs(result, expected)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[3][1], "clean")
+        self.assertEqual(run.call_args_list[1].args[3][:2], ["cargo", "test"])
+        self.assertEqual(
+            run.call_args_list[1].args[4], harness.BASELINE_TIMEOUT_SECONDS
+        )
 
 
 if __name__ == "__main__":

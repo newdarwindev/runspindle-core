@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -100,6 +101,8 @@ mutations = [
 MUTATIONS_PER_SHARD = 2
 SHARD_COUNT = (len(mutations) + MUTATIONS_PER_SHARD - 1) // MUTATIONS_PER_SHARD
 MAX_JOIN_INPUT = 64 * 1024
+BASELINE_TIMEOUT_SECONDS = 600
+MUTANT_TIMEOUT_SECONDS = 300
 
 
 def selected_mutations(shard: int | None) -> list[tuple[str, str, dict[str, str]]]:
@@ -113,6 +116,13 @@ def selected_mutations(shard: int | None) -> list[tuple[str, str, dict[str, str]
 
 def baseline_cases() -> list[str]:
     return sorted({case for _, case, _ in mutations})
+
+
+def write_source(path: pathlib.Path, source: str) -> None:
+    previous = path.stat().st_mtime_ns if path.exists() else 0
+    path.write_text(source)
+    updated = max(time.time_ns(), previous + 1_000_000)
+    os.utime(path, ns=(updated, updated))
 
 
 def checkout_sha() -> str:
@@ -187,14 +197,74 @@ def verify_shards(receipts: object, source_sha: str) -> dict[str, str | int]:
 
 
 def run_case(
+    source_root: pathlib.Path,
     target: pathlib.Path,
     builder: dict[str, str],
-    source: str,
     case: str | None,
+    *,
+    clean: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    with tempfile.TemporaryDirectory(
-        prefix="core-artifact-evidence-source-"
-    ) as directory:
+    if clean:
+        clean_target = container_run(
+            source_root,
+            target,
+            builder,
+            [
+                "cargo",
+                "clean",
+                "-p",
+                "runspindle-core",
+                "--target-dir",
+                "/work/local/linux-target",
+            ],
+            60,
+        )
+        clean_target.check_returncode()
+    command = [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--features",
+        FEATURES,
+        "--target-dir",
+        "/work/local/linux-target",
+        "--test",
+        "authenticated_artifacts",
+    ]
+    if case is not None:
+        command += [case, "--", "--exact", "--test-threads=1"]
+    else:
+        command += ["--", "--test-threads=1"]
+    # Cargo diagnostics on stderr can split a libtest result line on stdout.
+    return container_run(
+        source_root,
+        target,
+        builder,
+        command,
+        BASELINE_TIMEOUT_SECONDS if case is None else MUTANT_TIMEOUT_SECONDS,
+        combine_output=False,
+    )
+
+
+def run_mutations(shard: int | None = None) -> dict[str, object]:
+    selected = selected_mutations(shard)
+    revision = checkout_sha() if shard is not None else None
+    source = (ROOT / "src/authenticated_artifacts.rs").read_text()
+    pins = json.loads((ROOT / "temporal/toolchain.json").read_text())
+    _, builder = select(pins)
+    for name, _, replacements in mutations:
+        for old in replacements:
+            if source.count(old) != 1:
+                raise AssertionError("mutation anchor drift: " + name)
+    cases = baseline_cases()
+    observed = []
+    with (
+        isolated_target(ROOT, "artifact-evidence") as target,
+        tempfile.TemporaryDirectory(
+            prefix="core-artifact-evidence-source-"
+        ) as directory,
+    ):
         root = pathlib.Path(directory)
         for item in (
             "Cargo.toml",
@@ -210,58 +280,11 @@ def run_case(
                 shutil.copytree(original, destination)
             else:
                 shutil.copyfile(original, destination)
-        (root / "src/authenticated_artifacts.rs").write_text(source)
-        clean = container_run(
-            root,
-            target,
-            builder,
-            [
-                "cargo",
-                "clean",
-                "-p",
-                "runspindle-core",
-                "--target-dir",
-                "/work/local/linux-target",
-            ],
-            60,
-        )
-        clean.check_returncode()
-        command = [
-            "cargo",
-            "test",
-            "--locked",
-            "--offline",
-            "--features",
-            FEATURES,
-            "--target-dir",
-            "/work/local/linux-target",
-            "--test",
-            "authenticated_artifacts",
-        ]
-        if case is not None:
-            command += [case, "--", "--exact", "--test-threads=1"]
-        else:
-            command += ["--", "--test-threads=1"]
-        # Cargo diagnostics on stderr can split a libtest result line on stdout.
-        return container_run(root, target, builder, command, 300, combine_output=False)
-
-
-def run_mutations(shard: int | None = None) -> dict[str, object]:
-    selected = selected_mutations(shard)
-    revision = checkout_sha() if shard is not None else None
-    source = (ROOT / "src/authenticated_artifacts.rs").read_text()
-    pins = json.loads((ROOT / "temporal/toolchain.json").read_text())
-    _, builder = select(pins)
-    for name, _, replacements in mutations:
-        for old in replacements:
-            if source.count(old) != 1:
-                raise AssertionError("mutation anchor drift: " + name)
-    cases = baseline_cases()
-    observed = []
-    with isolated_target(ROOT, "artifact-evidence") as target:
+        source_path = root / "src/authenticated_artifacts.rs"
         # Run the unmodified suite first in the same image, offline closure,
-        # feature set, test binary and private target used by every mutant.
-        baseline = run_case(target, builder, source, None)
+        # source tree, feature set, test binary and private target used by every mutant.
+        write_source(source_path, source)
+        baseline = run_case(root, target, builder, None, clean=True)
         if baseline.returncode or any(
             f"test {case} ... ok" not in baseline.stdout for case in cases
         ):
@@ -272,7 +295,8 @@ def run_mutations(shard: int | None = None) -> dict[str, object]:
             mutated = source
             for old, new in replacements.items():
                 mutated = mutated.replace(old, new)
-            run = run_case(target, builder, mutated, case)
+            write_source(source_path, mutated)
+            run = run_case(root, target, builder, case)
             if not (
                 run.returncode
                 and f"test {case} ... FAILED" in run.stdout
