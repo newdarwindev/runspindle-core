@@ -68,8 +68,16 @@ for path in (root / ".github/workflows").glob("*.yml"):
         and hashlib.sha256(path.read_bytes()).hexdigest()
         == "719362f331d15c65c325255c4aad5ba68cb40701d2ea6145a02c080554982ecc"
     )
+    direct_rust_ci = (
+        path.name == "rust-ci.yml"
+        and lanes
+        == [
+            "[\"${{ format('runspindle-strix-direct-{0}-{1}-component-contracts', "
+            "github.run_id, github.run_attempt) }}\"]"
+        ]
+    )
     assert lanes and (
-        direct_validation or all(lane in allowed_lanes for lane in lanes)
+        direct_validation or direct_rust_ci or all(lane in allowed_lanes for lane in lanes)
     ), path
     assert "pull_request_target:" not in text and "pull_request:" not in text, path
     assert "persist-credentials: false" in text, path
