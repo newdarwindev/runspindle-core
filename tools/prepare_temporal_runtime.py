@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from typing import Any
@@ -80,13 +81,22 @@ def cargo_paths() -> tuple[pathlib.Path, pathlib.Path]:
         or not target.is_relative_to(mount)
     ):
         raise RuntimeError("Cargo home and target must reside on /srv/builds")
-    cargo_home.mkdir(parents=True, exist_ok=True)
-    target.mkdir(parents=True, exist_ok=True)
-    if (
-        cargo_home.stat().st_dev != mount.stat().st_dev
-        or target.stat().st_dev != mount.stat().st_dev
-    ):
-        raise RuntimeError("Cargo paths are not on the mounted builds volume")
+    if cargo_home.is_relative_to(target) or target.is_relative_to(cargo_home):
+        raise RuntimeError("Cargo home and target must be separate")
+    device = mount.stat().st_dev
+    for path in (cargo_home, target):
+        ancestor = path
+        while not ancestor.exists():
+            ancestor = ancestor.parent
+        metadata = ancestor.stat()
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError("Cargo path ancestor must be a directory")
+        if metadata.st_dev != device:
+            raise RuntimeError("Cargo paths are not on the mounted builds volume")
+    for path in (cargo_home, target):
+        path.mkdir(parents=True, exist_ok=True)
+        if path.stat().st_dev != device:
+            raise RuntimeError("Cargo paths are not on the mounted builds volume")
     return cargo_home, target
 
 
