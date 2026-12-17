@@ -1,10 +1,10 @@
 # Core issue 88 contract matrix
 
 **Evidence class:** local component tests on Core `8fd353625fb7724ae0aadd4b6ff16a36b4b3c898`.
-This record maps current test coverage. It does not qualify a deployed Core or an
+This record maps the test coverage observed on that source revision. It does not qualify a deployed Core or an
 upgraded Temporal history.
 
-## Current component coverage
+## Recorded component coverage
 
 | Contract area | Independent checks |
 | --- | --- |
@@ -17,7 +17,7 @@ upgraded Temporal history.
 ## Validation run
 
 `CARGO_HOME=/srv/builds/cargo/core-pr83-diagnostic-registry-20261204 cargo test --locked --all-features --all-targets`
-passed on this checkout. Cargo used the PATH launcher, which verified the UUID-mounted
+passed on the recorded source revision. Cargo used the PATH launcher, which verified the UUID-mounted
 `/srv/builds` volume and placed build output there. The all-features run reported 11
 ignored tests: the real Browser/Tether integration tests require their explicit
 pinned packages, and the history-boundary test is diagnostic-only. No live provider,
@@ -33,11 +33,13 @@ Cloned active database records are not qualified as a multi-writer topology; the
 component explicitly declares multiple registry authorities unsupported. That case
 needs its own independent fixture before any copy/recovery claim.
 
-The current-source pinned Temporal replay was not run. `docs/runtime-tests.json`
-records an older source base; current source hashes differ, and the pinned x86_64
-builder archive could not be reconstructed with its exact digest. The prepared
-builder closure is therefore still required to verify deterministic signal/cancel
-history ordering, stale-queue reconnect, and real development-store replay against
-the current source. No Temporal SDK/workflow upgrade compatibility is claimed.
+The current-source pinned Temporal replay remains unqualified.
+`docs/runtime-tests.json` records an older source base. In the historical run
+above, the pinned x86_64 builder archive could not be reconstructed with its
+exact digest. The later [x64 preparation receipt](runtime-preparation-run-20261207.json)
+records prepared dependency artifacts only, not a Temporal replay. Deterministic
+signal/cancel history ordering, stale-queue reconnect, and durable-store replay
+still need verification against the current exact source. No Temporal SDK or
+workflow upgrade compatibility is claimed.
 
 Core issue #88 remains open for that exact pinned replay and any gaps it exposes.
