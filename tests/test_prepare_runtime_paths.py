@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 from tools.prepare_temporal_runtime import ROOT, cargo_paths
 
-
 BUILDS_UUID = "9ed2ab68-7a7c-4cf4-8c28-594742bcae0d"
 
 
@@ -43,52 +42,69 @@ class CargoPathTests(unittest.TestCase):
             cargo_paths()
 
     def test_storage_overrides_must_use_the_builds_mount(self) -> None:
-        os.environ.update(
-            RUNSPINDLE_CARGO_HOME="/home/standard/.cargo",
-            RUNSPINDLE_PREPARED_CARGO_TARGET_DIR="/srv/builds/target",
-            RUNSPINDLE_BUILDS_UUID=BUILDS_UUID,
-        )
-        with patch(
-            "tools.prepare_temporal_runtime.subprocess.check_output",
-            return_value=BUILDS_UUID + "\n",
-        ):
-            with self.assertRaisesRegex(RuntimeError, "must reside on /srv/builds"):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory).resolve()
+            mount = base / "builds"
+            mount.mkdir()
+            os.environ.update(
+                RUNSPINDLE_CARGO_HOME=str(base / "outside"),
+                RUNSPINDLE_PREPARED_CARGO_TARGET_DIR=str(mount / "target"),
+                RUNSPINDLE_BUILDS_UUID=BUILDS_UUID,
+            )
+            with (
+                patch("tools.prepare_temporal_runtime.BUILDS_ROOT", mount),
+                patch(
+                    "tools.prepare_temporal_runtime.subprocess.check_output",
+                    return_value=BUILDS_UUID + "\n",
+                ),
+                self.assertRaisesRegex(RuntimeError, "must reside on /srv/builds"),
+            ):
                 cargo_paths()
+            self.assertFalse((base / "outside").exists())
+            self.assertEqual(list(mount.iterdir()), [])
 
     def test_storage_overrides_check_mount_uuid_and_device(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/srv/builds/cargo") as directory:
-            base = pathlib.Path(directory)
-            cargo_home = base / "cargo-home"
-            target = base / "target"
+        with tempfile.TemporaryDirectory() as directory:
+            mount = pathlib.Path(directory).resolve()
+            cargo_home = mount / "cargo-home"
+            target = mount / "target"
             os.environ.update(
                 RUNSPINDLE_CARGO_HOME=str(cargo_home),
                 RUNSPINDLE_PREPARED_CARGO_TARGET_DIR=str(target),
                 RUNSPINDLE_BUILDS_UUID=BUILDS_UUID,
             )
-            with patch(
-                "tools.prepare_temporal_runtime.subprocess.check_output",
-                return_value=BUILDS_UUID + "\n",
+            with (
+                patch("tools.prepare_temporal_runtime.BUILDS_ROOT", mount),
+                patch(
+                    "tools.prepare_temporal_runtime.subprocess.check_output",
+                    return_value=BUILDS_UUID + "\n",
+                ) as findmnt,
             ):
                 self.assertEqual(cargo_paths(), (cargo_home, target))
-            builds_device = pathlib.Path("/srv/builds").stat().st_dev
-            self.assertEqual(cargo_home.stat().st_dev, builds_device)
-            self.assertEqual(target.stat().st_dev, builds_device)
+            findmnt.assert_called_once_with(
+                ["findmnt", "-rn", "-M", str(mount), "-o", "UUID"], text=True
+            )
+            self.assertEqual(cargo_home.stat().st_dev, mount.stat().st_dev)
+            self.assertEqual(target.stat().st_dev, mount.stat().st_dev)
 
     def test_storage_overrides_reject_wrong_mount_uuid(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/srv/builds/cargo") as directory:
-            base = pathlib.Path(directory)
+        with tempfile.TemporaryDirectory() as directory:
+            mount = pathlib.Path(directory).resolve()
             os.environ.update(
-                RUNSPINDLE_CARGO_HOME=str(base / "cargo-home"),
-                RUNSPINDLE_PREPARED_CARGO_TARGET_DIR=str(base / "target"),
+                RUNSPINDLE_CARGO_HOME=str(mount / "cargo-home"),
+                RUNSPINDLE_PREPARED_CARGO_TARGET_DIR=str(mount / "target"),
                 RUNSPINDLE_BUILDS_UUID="wrong-uuid",
             )
-            with patch(
-                "tools.prepare_temporal_runtime.subprocess.check_output",
-                return_value=BUILDS_UUID + "\n",
+            with (
+                patch("tools.prepare_temporal_runtime.BUILDS_ROOT", mount),
+                patch(
+                    "tools.prepare_temporal_runtime.subprocess.check_output",
+                    return_value=BUILDS_UUID + "\n",
+                ),
+                self.assertRaisesRegex(RuntimeError, "not mounted"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "not mounted"):
-                    cargo_paths()
-
+                cargo_paths()
+            self.assertEqual(list(mount.iterdir()), [])
 
 
 class CargoPathPreflightTests(unittest.TestCase):
@@ -97,20 +113,33 @@ class CargoPathPreflightTests(unittest.TestCase):
         cases = (
             ("separate", mount / "home", mount / "target", 7, None, 2),
             (
-                "nested", mount / "home", mount / "home" / "target",
-                7, "must be separate", 0,
+                "nested",
+                mount / "home",
+                mount / "home" / "target",
+                7,
+                "must be separate",
+                0,
             ),
             (
-                "identical", mount / "home", mount / "home",
-                7, "must be separate", 0,
+                "identical",
+                mount / "home",
+                mount / "home",
+                7,
+                "must be separate",
+                0,
             ),
             (
-                "wrong-device", mount / "home", mount / "target",
-                8, "not on the mounted builds volume", 0,
+                "wrong-device",
+                mount / "home",
+                mount / "target",
+                8,
+                "not on the mounted builds volume",
+                0,
             ),
         )
         for label, home, target, target_device, error, writes in cases:
             with self.subTest(case=label):
+
                 def fake_stat(path: pathlib.Path) -> SimpleNamespace:
                     return SimpleNamespace(
                         st_dev=target_device if path == target else 7,
@@ -118,18 +147,26 @@ class CargoPathPreflightTests(unittest.TestCase):
                     )
 
                 with (
-                    patch.dict(os.environ, {
-                        "RUNSPINDLE_CARGO_HOME": str(home),
-                        "RUNSPINDLE_PREPARED_CARGO_TARGET_DIR": str(target),
-                        "RUNSPINDLE_BUILDS_UUID": BUILDS_UUID,
-                    }),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "RUNSPINDLE_CARGO_HOME": str(home),
+                            "RUNSPINDLE_PREPARED_CARGO_TARGET_DIR": str(target),
+                            "RUNSPINDLE_BUILDS_UUID": BUILDS_UUID,
+                        },
+                    ),
                     patch.object(
-                        pathlib.Path, "resolve", autospec=True,
+                        pathlib.Path,
+                        "resolve",
+                        autospec=True,
                         side_effect=lambda path, **_: path,
                     ),
                     patch.object(pathlib.Path, "exists", return_value=True),
                     patch.object(
-                        pathlib.Path, "stat", autospec=True, side_effect=fake_stat,
+                        pathlib.Path,
+                        "stat",
+                        autospec=True,
+                        side_effect=fake_stat,
                     ),
                     patch.object(pathlib.Path, "mkdir") as mkdir,
                     patch(
@@ -143,7 +180,6 @@ class CargoPathPreflightTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, error):
                             cargo_paths()
                     self.assertEqual(mkdir.call_count, writes)
-
 
     def test_missing_paths_require_directory_ancestors_before_mkdir(self) -> None:
         mount = pathlib.Path("/srv/builds")
@@ -167,18 +203,29 @@ class CargoPathPreflightTests(unittest.TestCase):
                     created.add(path)
 
                 with (
-                    patch.dict(os.environ, {
-                        "RUNSPINDLE_CARGO_HOME": str(home),
-                        "RUNSPINDLE_PREPARED_CARGO_TARGET_DIR": str(target),
-                        "RUNSPINDLE_BUILDS_UUID": BUILDS_UUID,
-                    }),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "RUNSPINDLE_CARGO_HOME": str(home),
+                            "RUNSPINDLE_PREPARED_CARGO_TARGET_DIR": str(target),
+                            "RUNSPINDLE_BUILDS_UUID": BUILDS_UUID,
+                        },
+                    ),
                     patch.object(
-                        pathlib.Path, "resolve", autospec=True,
+                        pathlib.Path,
+                        "resolve",
+                        autospec=True,
                         side_effect=lambda path, **_: path,
                     ),
-                    patch.object(pathlib.Path, "exists", autospec=True, side_effect=exists),
-                    patch.object(pathlib.Path, "stat", autospec=True, side_effect=fake_stat),
-                    patch.object(pathlib.Path, "mkdir", autospec=True, side_effect=mkdir),
+                    patch.object(
+                        pathlib.Path, "exists", autospec=True, side_effect=exists
+                    ),
+                    patch.object(
+                        pathlib.Path, "stat", autospec=True, side_effect=fake_stat
+                    ),
+                    patch.object(
+                        pathlib.Path, "mkdir", autospec=True, side_effect=mkdir
+                    ),
                     patch(
                         "tools.prepare_temporal_runtime.subprocess.check_output",
                         return_value=BUILDS_UUID,
@@ -188,7 +235,9 @@ class CargoPathPreflightTests(unittest.TestCase):
                         self.assertEqual(cargo_paths(), (home, target))
                         self.assertEqual(created, {home, target})
                     else:
-                        with self.assertRaisesRegex(RuntimeError, "ancestor must be a directory"):
+                        with self.assertRaisesRegex(
+                            RuntimeError, "ancestor must be a directory"
+                        ):
                             cargo_paths()
                         self.assertFalse(created)
 

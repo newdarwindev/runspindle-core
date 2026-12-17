@@ -16,6 +16,7 @@ import sys
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+BUILDS_ROOT = pathlib.Path("/srv/builds")
 sys.path.insert(0, str(ROOT))
 from tools.prepared_builder import select  # noqa: E402
 
@@ -57,11 +58,9 @@ def cargo_paths() -> tuple[pathlib.Path, pathlib.Path]:
     cargo_home = pathlib.Path(
         cargo_home_value or pathlib.Path.home() / ".cargo"
     ).resolve()
-    target = pathlib.Path(
-        target_value or ROOT / "local/linux-target"
-    ).resolve()
+    target = pathlib.Path(target_value or ROOT / "local/linux-target").resolve()
     if not any((cargo_home_value, target_value, uuid_value)):
-        if pathlib.Path("/srv/builds").is_mount():
+        if BUILDS_ROOT.is_mount():
             raise RuntimeError(
                 "mounted /srv/builds requires explicit Cargo storage overrides"
             )
@@ -70,16 +69,13 @@ def cargo_paths() -> tuple[pathlib.Path, pathlib.Path]:
         raise RuntimeError(
             "storage overrides require Cargo home, target directory, and builds UUID"
         )
-    mount = pathlib.Path("/srv/builds").resolve(strict=True)
+    mount = BUILDS_ROOT.resolve(strict=True)
     actual_uuid = subprocess.check_output(
         ["findmnt", "-rn", "-M", str(mount), "-o", "UUID"], text=True
     ).strip()
     if actual_uuid != uuid_value:
         raise RuntimeError("the approved Cargo builds volume is not mounted")
-    if (
-        not cargo_home.is_relative_to(mount)
-        or not target.is_relative_to(mount)
-    ):
+    if not cargo_home.is_relative_to(mount) or not target.is_relative_to(mount):
         raise RuntimeError("Cargo home and target must reside on /srv/builds")
     if cargo_home.is_relative_to(target) or target.is_relative_to(cargo_home):
         raise RuntimeError("Cargo home and target must be separate")
