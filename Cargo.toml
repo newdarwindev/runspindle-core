@@ -8,6 +8,7 @@ autobins = false
 [features]
 browser-child-peer = ["artifact-store", "dep:rustix"]
 authenticated-artifacts = ["artifact-store", "dep:ring"]
+candidate-approval = ["artifact-store", "dep:ring"]
 runtime-envelope = ["delivery-runtime"]
 verified-authority = ["runtime-envelope", "dep:ring"]
 delivery-runtime = ["host-runtime", "artifact-store"]

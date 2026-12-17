@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -42,6 +43,15 @@ def run(
     exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
     fixture = f"synthetic delivered artifact {seed}".encode() + b"\x00\xff"
     expected = hashlib.sha256(fixture).hexdigest()
+
+    def share_sqlite_sidecars(path: pathlib.Path) -> None:
+        # Host-side WAL readers otherwise leave 0644 sidecars that the
+        # capability-restricted runtime container cannot update.
+        for suffix in ("-wal", "-shm"):
+            sidecar = pathlib.Path(str(path) + suffix)
+            if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
+                sidecar.chmod(0o666)
+
     a = admission(seed)
     binding = {
         k: a[k]
@@ -68,6 +78,8 @@ def run(
     }
     with tempfile.TemporaryDirectory(prefix="delivery-lane-") as tmp:
         directory = pathlib.Path(tmp)
+        # The runtime container drops DAC override; its SQLite stores need write access.
+        directory.chmod(0o777)
         mounts = [{"source": str(directory), "target": "/effects", "read_only": False}]
 
         def write(name: str, value: Any) -> None:
@@ -102,13 +114,14 @@ def run(
                 return json.loads(logs) if logs.strip() else None
 
             def db_rows(sql: str) -> list[Any]:
+                path = directory / "core.sqlite"
                 with closing(
-                    sqlite3.connect(
-                        "file:" + str(directory / "core.sqlite") + "?mode=rw", uri=True
-                    )
+                    sqlite3.connect("file:" + str(path) + "?mode=rw", uri=True)
                 ) as db:
                     db.execute("PRAGMA query_only=ON")
-                    return db.execute(sql).fetchall()
+                    rows = db.execute(sql).fetchall()
+                share_sqlite_sidecars(path)
+                return rows
 
             artifact("stage", 96)
             rows = db_rows("SELECT reference,bytes FROM artifacts")
@@ -196,12 +209,14 @@ def run(
                     sqlite3.connect("file:" + str(path) + "?mode=rw", uri=True)
                 ) as db:
                     db.execute("PRAGMA query_only=ON")
-                    return [
+                    calls = [
                         (action, json.loads(r))
                         for action, r in db.execute(
                             "SELECT action,request FROM calls ORDER BY id"
                         )
                     ]
+                share_sqlite_sidecars(path)
+                return calls
 
             w = worker()
             workflow = f"delivery-{seed}"
@@ -249,6 +264,7 @@ def run(
                         db.execute("SELECT count(*) FROM receipts").fetchone()[0] == 0,
                         "fabricated before-send receipt",
                     )
+                share_sqlite_sidecars(directory / "destination.sqlite")
                 result = {
                     "boundary": "reservation_before_send",
                     "state": "unknown",
@@ -272,6 +288,7 @@ def run(
                     receipts = db.execute(
                         "SELECT receipt,bytes FROM receipts"
                     ).fetchall()
+                share_sqlite_sidecars(directory / "destination.sqlite")
                 require(
                     len(receipts) == 1
                     and json.loads(receipts[0][0]) == final["receipt"]

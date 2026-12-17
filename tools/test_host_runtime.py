@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -112,12 +113,22 @@ def run(
     }
     with tempfile.TemporaryDirectory(prefix="core-host-lane-") as tmp:
         directory = pathlib.Path(tmp)
+        # The runtime container drops DAC override; its SQLite stores need write access.
+        directory.chmod(0o777)
         mounts = [{"source": str(directory), "target": "/effects", "read_only": False}]
 
         def write() -> None:
             p = directory / "native-script.next"
             p.write_text(json.dumps(script))
             p.replace(directory / "native-script.json")
+
+        def share_sqlite_sidecars(path: pathlib.Path) -> None:
+            # Host-side WAL readers otherwise leave 0644 sidecars that the
+            # capability-restricted runtime container cannot update.
+            for suffix in ("-wal", "-shm"):
+                sidecar = pathlib.Path(str(path) + suffix)
+                if sidecar.exists() and sidecar.stat().st_uid == os.getuid():
+                    sidecar.chmod(0o666)
 
         def ledger() -> list[str]:
             p = directory / "native-peer.sqlite"
@@ -127,9 +138,11 @@ def run(
                 sqlite3.connect("file:" + str(p) + "?mode=rw", uri=True)
             ) as db:
                 db.execute("PRAGMA query_only=ON")
-                return [
+                actions = [
                     x[0] for x in db.execute("SELECT action FROM calls ORDER BY id")
                 ]
+            share_sqlite_sidecars(p)
+            return actions
 
         write()
         with module.Lane(platform_prepared) as lane:
