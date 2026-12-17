@@ -133,4 +133,4 @@ The selector checks the Docker engine target and exact image ID and architecture
 
 The 2026-11-13 runtime check passed. Its [receipt](runtime-tests.json) records `37e0594269e52446d66b565adbbad0663394aa9d` as `core_base`. That revision lacks three of the eight recorded files and differs on three others. Its direct child `d50e219c8df21b06bfdc2eba75e6a58ed9b4596e` matches all eight SHA-256 values. The receipt leaves the exact checkout during the run unknown.
 
-At `8fd353625fb7724ae0aadd4b6ff16a36b4b3c898`, the recorded hashes differ for `Cargo.lock`, `Cargo.toml`, `src/bin/temporal-runtime.rs`, `src/lib.rs`, `src/runtime.rs` and `temporal/toolchain.json`. We have no replay result for that revision. `STATUS.json` records the comparison.
+At the original comparison revision `8fd353625fb7724ae0aadd4b6ff16a36b4b3c898` and at the newer base `be70a0bbdfa698084b0ea9d0dc6d01db484dee90`, the recorded hashes differ for `Cargo.lock`, `Cargo.toml`, `src/bin/temporal-runtime.rs`, `src/lib.rs`, `src/runtime.rs` and `temporal/toolchain.json`. This receipt does not establish replay results for either revision. `STATUS.json` records the newer comparison.

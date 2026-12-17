@@ -73,8 +73,8 @@
   },
   "runtime_test_evidence": "docs/runtime-tests.json",
   "runtime_test_evidence_freshness": {
-    "current_checkout_revision": "8fd353625fb7724ae0aadd4b6ff16a36b4b3c898",
-    "current_replay": "not_run",
+    "comparison_revision": "be70a0bbdfa698084b0ea9d0dc6d01db484dee90",
+    "comparison_replay": "not_run",
     "evidence": "docs/runtime-tests.json",
     "historical_core_base": "37e0594269e52446d66b565adbbad0663394aa9d",
     "historical_hash_matching_revision": "d50e219c8df21b06bfdc2eba75e6a58ed9b4596e",
@@ -87,7 +87,7 @@
       "src/runtime.rs",
       "temporal/toolchain.json"
     ],
-    "source_hashes_match_current_checkout": false
+    "source_hashes_match_comparison_revision": false
   },
   "selected_source_migration": "partial",
   "shared_fixture_consumer": {
