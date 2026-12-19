@@ -175,6 +175,8 @@ DIAGNOSTIC_CODES = {
     "target_cleanup": frozenset({"failed", "permission_denied"}),
     "target_integrity": frozenset({"failed", "permission_denied"}),
     "builder_selection": frozenset({"unavailable", "identity_mismatch"}),
+    "builder_runtime": frozenset({"failed", "nonzero", "timeout"}),
+    "builder_cleanup": frozenset({"failed", "timeout"}),
     "compilation": frozenset({"failed"}),
     "mutation": frozenset({"not_detected", "anchor_drift"}),
     "dependency_preparation": frozenset({"unavailable"}),
