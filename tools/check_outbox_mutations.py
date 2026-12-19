@@ -162,7 +162,9 @@ with isolated_target(ROOT, "outbox-mutations") as target:
                 timeout=300,
             )
             if not detected(name, case, run):
-                raise AssertionError("outbox behavioral mutation was not verified: " + name)
+                raise AssertionError(
+                    "outbox behavioral mutation was not verified: " + name
+                )
             observed.append(
                 {"mutation": name, "test": case, "behavioral_failure_observed": True}
             )
