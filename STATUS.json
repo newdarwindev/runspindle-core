@@ -73,7 +73,7 @@
   },
   "runtime_test_evidence": "docs/runtime-tests.json",
   "runtime_test_evidence_freshness": {
-    "comparison_revision": "be70a0bbdfa698084b0ea9d0dc6d01db484dee90",
+    "comparison_revision": "3d3cdf0c07593da1235b7a721b431bba4fc76a1e",
     "comparison_replay": "not_run",
     "evidence": "docs/runtime-tests.json",
     "historical_core_base": "37e0594269e52446d66b565adbbad0663394aa9d",
