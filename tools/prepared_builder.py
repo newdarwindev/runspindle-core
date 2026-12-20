@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import tarfile
 import uuid
+from dataclasses import dataclass
 from typing import Any, cast
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -121,6 +122,13 @@ def select(
     return key, cast(dict[str, str], builder)
 
 
+@dataclass
+class BuilderRunStage:
+    """Optional observation for one invocation; does not affect execution."""
+
+    name: str = "builder_runtime"
+
+
 def container_run(
     root: pathlib.Path,
     target: pathlib.Path,
@@ -129,6 +137,7 @@ def container_run(
     timeout: int,
     *,
     combine_output: bool = True,
+    stage: BuilderRunStage | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # A CLI timeout does not stop its container. Retain an unguessable owned name
     # so finally can force-remove precisely this invocation, then verify absence.
@@ -165,6 +174,8 @@ def container_run(
             timeout=timeout,
         )
     finally:
+        if stage is not None:
+            stage.name = "builder_cleanup"
         # No broad pruning, shared-container changes or daemon reconfiguration.
         # Failure to confirm cleanup aborts the harness, never counts a mutant.
         subprocess.run(
@@ -191,3 +202,5 @@ def container_run(
         )
         if remaining.stdout.strip():
             raise AssertionError("owned builder container survived cleanup")
+        if stage is not None:
+            stage.name = "builder_runtime"
