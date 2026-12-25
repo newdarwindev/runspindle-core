@@ -3,6 +3,58 @@ Current extension: the optional bounded Temporal runtime is documented in
 and [runtime-build.json](runtime-build.json). The records below retain the exact
 historical process-local model scope; they are not the current durable-lane report.
 
+## Core Temporal retry, cancellation, replay and identity (2026-12-09)
+
+The four focused contract receipts are recorded in
+[core-temporal-contracts-local-20261209.json](core-temporal-contracts-local-20261209.json)
+and rerun against the refreshed Platform main in
+[core-temporal-contracts-local-20261209-platform-da937c5.json](core-temporal-contracts-local-20261209-platform-da937c5.json).
+They were executed against Core base `8fd353625fb7724ae0aadd4b6ff16a36b4b3c898`
+with the working-file hashes recorded in the receipt, real SDK/Temporal workflows,
+and scoped synthetic peer effects. Retry reconciliation plus duplicate delivery
+kept the launch count at one; cancellation left zero pre-dispatch launches; replay
+left the independent ledger at 33 events; and execution identity stayed bound
+across worker recovery and history replay. All four cases report bounded deadlines
+and verified lane teardown. The rerun used Platform
+`da937c5b08ac8c310d226b432c5c46f673699739`; its consumed `temporal_lane.py` hash
+matches the earlier run.
+
+This is local isolated-integration evidence. `live_acceptance` remains `not_run`;
+it does not replace the required Core CI run or the separate orchestration acceptance.
+
+The local orchestration workflow candidate is
+[`.github/workflows/orchestration-test.yml`](../.github/workflows/orchestration-test.yml).
+It keeps the existing isolated x64 `strix` labels and 10-minute limit, checks out
+the exact Platform revision above, verifies the pinned prepared artifacts and
+x64 builder archive, then invokes the four-contract harness once. Its entrypoint
+rejects missing case, readback, identity or teardown receipts. Positive and
+negative offline controls passed locally. The workflow remains un dispatched;
+this candidate is not orchestration acceptance evidence.
+
+### PR 95 integration check, 2026-12-25
+
+The local working tree combined head `e0bbf790310b26159a052e871b0046fca1d210b9`
+with main `0dc5c5027f6944c9e8b24903c6b02937660c8d4d` and the receipt fixes.
+Component discovery now runs the offline Temporal suites. Synthetic regressions
+exercise full admissions, swapped workflow histories, cancellation order, all 21
+required readbacks and ambiguous cleanup failures. Normal and optimized Python
+each passed 224 tests and skipped three opt-in tests for the native namespace,
+Browser and Tether. Scaffold, shared fixtures, repository hygiene and pinned
+static checks passed with zero new diagnostics.
+
+The [head mutation job](https://github.com/newdarwindev/runspindle-core/actions/runs/49623267786/job/152824066355)
+reported an unclassified outbox checker exit. The [main job](https://github.com/newdarwindev/runspindle-core/actions/runs/50560786156/job/156010638673)
+passed with separate output streams. Synthetic checker tests exercised all eight
+cases with mocked Cargo results. The original cause remains unknown. The host
+Cargo launcher could not verify the builds mount UUID, so Rust and actual
+mutants remain unverified on the combined source.
+
+Both December 9 receipts predate changes to `Cargo.toml`, `src/durable.rs` and
+`src/lib.rs` and omit `src/candidate_approval.rs`. The pinned prepared runtime
+cannot qualify this source. A fresh reviewed build and matching pins are needed
+before isolated orchestration and teardown can be verified. The local no-rebuild
+mode still requires its approved single parent. No Temporal or live run occurred.
+
 # Core contract candidate: implementation evidence
 
 Prepared 2026-11-13 for independent review. This is an original dependency-free

@@ -10,7 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.prepared_builder import select
 
@@ -25,32 +25,56 @@ class BuilderSelectionTests(unittest.TestCase):
         self.addCleanup(environment.stop)
         os.environ.pop("RUNSPINDLE_BUILDER_ARCHIVE", None)
 
+    def assert_inspects(self, runner: Mock, image: str) -> None:
+        runner.assert_called_once_with(
+            [
+                "docker",
+                "image",
+                "inspect",
+                image,
+                "--format",
+                "{{.Id}} {{.Architecture}}",
+            ],
+            text=True,
+        )
+
     def test_native_x64_and_arm_pins(self) -> None:
         for engine, key, docker_arch in (
             ("linux amd64", "linux/x86_64", "amd64"),
             ("linux aarch64", "linux/aarch64", "arm64"),
         ):
-            image = PINS["builders"][key]["builder_image_id"]
-            with (
-                self.subTest(key=key),
-                patch(
-                    "tools.prepared_builder.subprocess.check_output",
-                    return_value=f"{image} {docker_arch}\n",
-                ),
-            ):
-                self.assertEqual(select(PINS, engine), (key, PINS["builders"][key]))
+            with self.subTest(key=key):
+                image = PINS["builders"][key]["builder_image_id"]
+                runner = Mock(return_value=f"{image} {docker_arch}\n")
+                self.assertEqual(
+                    select(PINS, engine, command_runner=runner),
+                    (key, PINS["builders"][key]),
+                )
+                self.assert_inspects(runner, image)
 
     def test_no_unpinned_or_wrong_architecture(self) -> None:
         for engine in ("linux ppc64le", "darwin amd64", "linux", "linux amd64 extra"):
-            with self.subTest(engine=engine), self.assertRaises(RuntimeError):
-                select(PINS, engine)
-        with patch(
-            "tools.prepared_builder.subprocess.check_output",
-            return_value=PINS["builders"]["linux/x86_64"]["builder_image_id"]
-            + " arm64\n",
+            with self.subTest(engine=engine):
+                runner = Mock(side_effect=AssertionError("unexpected inspection"))
+                with self.assertRaises(RuntimeError):
+                    select(PINS, engine, command_runner=runner)
+                runner.assert_not_called()
+        image = PINS["builders"]["linux/x86_64"]["builder_image_id"]
+        runner = Mock(return_value=f"{image} arm64\n")
+        with self.assertRaisesRegex(RuntimeError, "architecture mismatch"):
+            select(PINS, "linux amd64", command_runner=runner)
+        self.assert_inspects(runner, image)
+
+    def test_same_architecture_does_not_allow_another_image(self) -> None:
+        image = PINS["builders"]["linux/x86_64"]["builder_image_id"]
+        other = "sha256:" + "0" * 64
+        self.assertNotEqual(image, other)
+        runner = Mock(return_value=f"{other} amd64\n")
+        with self.assertRaisesRegex(
+            RuntimeError, "builder ID or architecture mismatch"
         ):
-            with self.assertRaisesRegex(RuntimeError, "architecture mismatch"):
-                select(PINS, "linux amd64")
+            select(PINS, "linux amd64", command_runner=runner)
+        self.assert_inspects(runner, image)
 
     def test_direct_script_loading_does_not_depend_on_working_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -91,19 +115,16 @@ class BuilderSelectionTests(unittest.TestCase):
                 closure_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
             )
             with patch.dict(os.environ, {"RUNSPINDLE_BUILDER_ARCHIVE": str(archive)}):
-                with patch(
-                    "tools.prepared_builder.subprocess.check_output",
-                    return_value="sha256:" + digest + " amd64\n",
-                ):
-                    selected = select(pins, "linux amd64")[1]
-                    self.assertEqual(selected["builder_image_id"], "sha256:" + digest)
-                    self.assertEqual(builder["builder_image_id"], original)
-                with patch(
-                    "tools.prepared_builder.subprocess.check_output",
-                    return_value="sha256:" + digest + " arm64\n",
-                ):
-                    with self.assertRaisesRegex(RuntimeError, "architecture mismatch"):
-                        select(pins, "linux amd64")
+                image = "sha256:" + digest
+                runner = Mock(return_value=f"{image} amd64\n")
+                selected = select(pins, "linux amd64", command_runner=runner)[1]
+                self.assert_inspects(runner, image)
+                self.assertEqual(selected["builder_image_id"], image)
+                self.assertEqual(builder["builder_image_id"], original)
+                runner = Mock(return_value=f"{image} arm64\n")
+                with self.assertRaisesRegex(RuntimeError, "architecture mismatch"):
+                    select(pins, "linux amd64", command_runner=runner)
+                self.assert_inspects(runner, image)
                 builder["closure_sha256"] = "0" * 64
                 with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
                     select(pins, "linux amd64", require_image=False)

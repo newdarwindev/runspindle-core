@@ -400,6 +400,11 @@ def prepare(
     dockerfile.write_text(
         f'FROM {runtime_base}\n{labels}COPY temporal-runtime /usr/local/bin/temporal-runtime\nCOPY notices /third-party-notices\nCOPY runtime-dependencies.json /third-party-notices/inventory.json\nENTRYPOINT ["/usr/local/bin/temporal-runtime"]\n'
     )
+    runtime_tag = os.environ.get(
+        "RUNSPINDLE_RUNTIME_IMAGE_TAG", "runspindle-core-runtime:prepared"
+    )
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", runtime_tag):
+        raise RuntimeError("invalid prepared runtime image tag")
     run(
         [
             "docker",
@@ -408,7 +413,7 @@ def prepare(
             "none",
             "--pull=false",
             "-t",
-            "runspindle-core-runtime:prepared",
+            runtime_tag,
             "-f",
             dockerfile,
             directory,
@@ -419,7 +424,7 @@ def prepare(
             "docker",
             "image",
             "inspect",
-            "runspindle-core-runtime:prepared",
+            runtime_tag,
             "--format",
             "{{.Id}}",
         ],
