@@ -24,6 +24,15 @@
   },
   "contract_test_evidence": "docs/local-contract-tests.json",
   "contract_tests": "passed",
+  "issue_88_contract_matrix": {
+    "status": "component_matrix_passed_temporal_replay_and_database_clone_qualification_pending",
+    "evidence": "docs/issue-88-contract-matrix.md",
+    "tested_source": "8fd353625fb7724ae0aadd4b6ff16a36b4b3c898",
+    "all_features_all_targets": "passed",
+    "temporal_current_source_replay": "not_run",
+    "historical_replay_blocker": "pinned_builder_archive_digest_unavailable",
+    "cloned_database_multi_writer": "not_supported_not_qualified"
+  },
   "delivery_outbox": {
     "evidence": "docs/delivery-runtime-tests.json",
     "real_Tether_transport": "blocked",
@@ -72,6 +81,23 @@
     "version": "runspindle.envelope.v1"
   },
   "runtime_test_evidence": "docs/runtime-tests.json",
+  "runtime_test_evidence_freshness": {
+    "comparison_revision": "3d3cdf0c07593da1235b7a721b431bba4fc76a1e",
+    "comparison_replay": "not_run",
+    "evidence": "docs/runtime-tests.json",
+    "historical_core_base": "37e0594269e52446d66b565adbbad0663394aa9d",
+    "historical_hash_matching_revision": "d50e219c8df21b06bfdc2eba75e6a58ed9b4596e",
+    "historical_observed_at": "2026-11-13T19:44:45.466620+00:00",
+    "mismatched_source_files": [
+      "Cargo.lock",
+      "Cargo.toml",
+      "src/bin/temporal-runtime.rs",
+      "src/lib.rs",
+      "src/runtime.rs",
+      "temporal/toolchain.json"
+    ],
+    "source_hashes_match_comparison_revision": false
+  },
   "selected_source_migration": "partial",
   "shared_fixture_consumer": {
     "evidence": "docs/shared-fixture-tests.json",
@@ -152,5 +178,16 @@
       "operational schema migration",
       "Actions CI"
     ]
+  },
+  "candidate_approval": {
+    "feature": "candidate-approval",
+    "contract": "runspindle.candidate-approval.v1",
+    "implementation": "opt_in_signed_candidate_receipts_global_budget_and_operator_managed_sqlite_trust_source",
+    "evidence": "docs/CANDIDATE_APPROVAL.md",
+    "component_tests": "passed_synthetic_seven_tests",
+    "production_trust_source": "operator_managed_sqlite_candidate_not_deployment_qualified",
+    "serving_activation": "not_implemented",
+    "core_refinery_joint_qualification": "not_run",
+    "issue_157": "open_partial_component_candidate"
   }
 }

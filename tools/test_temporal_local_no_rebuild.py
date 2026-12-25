@@ -25,6 +25,7 @@ from tools.temporal_local_no_rebuild import (
     PLATFORM_PREPARED_SHA256,
     LocalDockerObserver,
     LocalNoRebuildError,
+    confirmed_absent,
     inspect_pinned_image,
     run_after_verified_preflight,
     sha256_bytes,
@@ -59,6 +60,28 @@ def image_document(
 
 
 class TemporalLocalNoRebuildTests(unittest.TestCase):
+    def test_only_exact_missing_resource_diagnostics_prove_teardown(self) -> None:
+        for kind, reason in (
+            ("container", "Error: No such object: worker"),
+            ("container", "Error: No such container: worker"),
+            ("container", "Error response from daemon: No such container: worker"),
+            ("network", "Error response from daemon: network worker not found"),
+            ("volume", "Error response from daemon: get worker: no such volume"),
+        ):
+            result = subprocess.CompletedProcess([], 1, "[]\n", reason + "\n")
+            self.assertTrue(confirmed_absent(kind, "worker", result))
+            self.assertFalse(confirmed_absent(kind, "other", result))
+        for result in (
+            subprocess.CompletedProcess([], 0, "[{}]", ""),
+            subprocess.CompletedProcess([], 1, "", "permission denied"),
+            subprocess.CompletedProcess(
+                [], 1, "", "dial unix: no such file or directory"
+            ),
+            subprocess.CompletedProcess([], 1, "[{}]", "Error: No such object: worker"),
+            subprocess.CompletedProcess([], -9, "", "Error: No such object: worker"),
+        ):
+            self.assertFalse(confirmed_absent("container", "worker", result))
+
     def test_mutable_or_off_by_one_reference_is_rejected_before_inspect(self) -> None:
         calls: list[list[str]] = []
 

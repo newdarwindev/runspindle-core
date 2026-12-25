@@ -31,6 +31,30 @@ rejects missing case, readback, identity or teardown receipts. Positive and
 negative offline controls passed locally. The workflow remains un dispatched;
 this candidate is not orchestration acceptance evidence.
 
+### PR 95 integration check, 2026-12-25
+
+The local working tree combined head `e0bbf790310b26159a052e871b0046fca1d210b9`
+with main `0dc5c5027f6944c9e8b24903c6b02937660c8d4d` and the receipt fixes.
+Component discovery now runs the offline Temporal suites. Synthetic regressions
+exercise full admissions, swapped workflow histories, cancellation order, all 21
+required readbacks and ambiguous cleanup failures. Normal and optimized Python
+each passed 224 tests and skipped three opt-in tests for the native namespace,
+Browser and Tether. Scaffold, shared fixtures, repository hygiene and pinned
+static checks passed with zero new diagnostics.
+
+The [head mutation job](https://github.com/newdarwindev/runspindle-core/actions/runs/49623267786/job/152824066355)
+reported an unclassified outbox checker exit. The [main job](https://github.com/newdarwindev/runspindle-core/actions/runs/50560786156/job/156010638673)
+passed with separate output streams. Synthetic checker tests exercised all eight
+cases with mocked Cargo results. The original cause remains unknown. The host
+Cargo launcher could not verify the builds mount UUID, so Rust and actual
+mutants remain unverified on the combined source.
+
+Both December 9 receipts predate changes to `Cargo.toml`, `src/durable.rs` and
+`src/lib.rs` and omit `src/candidate_approval.rs`. The pinned prepared runtime
+cannot qualify this source. A fresh reviewed build and matching pins are needed
+before isolated orchestration and teardown can be verified. The local no-rebuild
+mode still requires its approved single parent. No Temporal or live run occurred.
+
 # Core contract candidate: implementation evidence
 
 Prepared 2026-11-13 for independent review. This is an original dependency-free
@@ -158,3 +182,7 @@ its actual adapter work remain open; operational acceptance continues to fail cl
 The `ci/campaign-arch-builders-20261114` branch changes the prepared-toolchain interface for the approved x64 CI campaign. `temporal/toolchain.json` now holds distinct ARM64 and x64 builder pins. The existing ARM builder ID and tool hashes are preserved. The x64 Docker-loaded builder ID is `sha256:9045681d1e2443e55bffe0c86dd93ee262157ea807fbf55c4e58e82699c9a53e`; its staged archive is pinned by platform image manifest digest `9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd61527c`.
 
 The selector checks the Docker engine target and exact image ID and architecture. Missing pins, unsupported engines, and wrong-architecture images fail closed. The runtime preparation and offline Rust/mutation entrypoints use the selected native builder. `python3 -m unittest tools/test_prepared_builder.py -q` passed 3 tests; `python3 -m compileall -q tools` and `python3 tools/check_scaffold.py` passed locally. This is source-level/component evidence only. A clean-source x64 Temporal/SQLite build and twice-run qualification, complete mutation inventory, GitHub CI, independent review, and integration acceptance remain pending. Historical ARM records in `docs/runtime-build.json` and `docs/runtime-tests.json` have not been reinterpreted as x64 evidence.
+
+The 2026-11-13 runtime check passed. Its [receipt](runtime-tests.json) records `37e0594269e52446d66b565adbbad0663394aa9d` as `core_base`. That revision lacks three of the eight recorded files and differs on three others. Its direct child `d50e219c8df21b06bfdc2eba75e6a58ed9b4596e` matches all eight SHA-256 values. The receipt leaves the exact checkout during the run unknown.
+
+At the original comparison revision `8fd353625fb7724ae0aadd4b6ff16a36b4b3c898` and at the newer base `be70a0bbdfa698084b0ea9d0dc6d01db484dee90`, the recorded hashes differ for `Cargo.lock`, `Cargo.toml`, `src/bin/temporal-runtime.rs`, `src/lib.rs`, `src/runtime.rs` and `temporal/toolchain.json`. Neither comparison establishes replay results. At current main `3d3cdf0c07593da1235b7a721b431bba4fc76a1e`, 6 of the eight recorded source hashes differ: `Cargo.lock`, `Cargo.toml`, `src/bin/temporal-runtime.rs`, `src/lib.rs`, `src/runtime.rs`, `temporal/toolchain.json`. This is a byte-level comparison, not a replay run. `STATUS.json` records this latest comparison.

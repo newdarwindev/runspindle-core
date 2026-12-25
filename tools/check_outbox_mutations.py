@@ -12,6 +12,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.mutation_target import isolated_target  # noqa: E402
+from tools.outbox_mutation_verdict import detected  # noqa: E402
 from tools.prepared_builder import select  # noqa: E402
 
 source = (ROOT / "src/outbox.rs").read_text()
@@ -157,24 +158,13 @@ with isolated_target(ROOT, "outbox-mutations") as target:
                 ],
                 text=True,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE,
                 timeout=300,
             )
-            if not (
-                run.returncode
-                and f"test {case} ... FAILED" in run.stdout
-                and "could not compile" not in run.stdout
-                and (
-                    name != "reserve-after-whole-store-loss"
-                    or "rebuilt store recorded outbox for the old request" in run.stdout
+            if not detected(name, case, run):
+                raise AssertionError(
+                    "outbox behavioral mutation was not verified: " + name
                 )
-                and (
-                    name != "claim-delivery-after-failed-settlement-commit"
-                    or "a refused WAL commit must not report successful delivery"
-                    in run.stdout
-                )
-            ):
-                raise AssertionError(run.stdout[-5000:])
             observed.append(
                 {"mutation": name, "test": case, "behavioral_failure_observed": True}
             )

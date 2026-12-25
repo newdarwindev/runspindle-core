@@ -37,9 +37,11 @@ def complete_binding(value: Any) -> bool:
 
 
 def observed_history_binding(
-    expected: dict[str, Any], activity_calls: list[dict[str, Any]]
+    expected_admission: dict[str, Any], activity_calls: list[dict[str, Any]]
 ) -> dict[str, Any]:
     """Require every effect-port history input to carry the exact seven-field binding."""
+    # Runtime v1 flattens Binding into Admission alongside delivery and grant fields.
+    expected = {field: expected_admission.get(field) for field in IDENTITY_FIELDS}
     if not complete_binding(expected):
         raise ValueError("expected execution identity binding is incomplete")
     if not activity_calls:
@@ -47,6 +49,8 @@ def observed_history_binding(
 
     observed: list[dict[str, Any]] = []
     for call in activity_calls:
+        if not isinstance(call, dict) or not call.get("action"):
+            raise ValueError("history activity input has no port action")
         admission = call.get("admission")
         if not isinstance(admission, dict):
             raise ValueError("history activity input has no admission binding")

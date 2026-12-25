@@ -62,8 +62,21 @@ BUILDER_SHA256 = "9e872bae015df2787ef50be0a1fcd5d96b0f3f2a2f5b11414ef388f1dd6152
 BUILDER_BYTES = 621462027
 EXPECTED_CASES = {"retry", "cancellation", "replay", "identity"}
 REQUIRED_CHECKS = {
+    "concurrent_duplicate_same_job",
+    "offline_pin_zero_launch",
+    "delivery_conflict_denied",
+    "active_revision_denied",
+    "unknown_version_denied",
+    "fresh_worker_and_server_database_recovery",
+    "revoked_authority_no_effect",
+    "same_observed_native_identity",
     "lost_reply_discover_before_retry",
     "retried_duplicate_delivery_same_job_no_duplicate_effect",
+    "stale_cancel_denied",
+    "cancel_ack_not_terminal",
+    "completion_wins_cancel_race",
+    "next_revision_after_terminal",
+    "old_duplicate_original_binding",
     "cancel_during_online_observation_zero_launch",
     "history_records_online_reply_after_cancel_acceptance",
     "real_history_replay_registry_and_operations",
@@ -291,55 +304,60 @@ def verify_harness(
             raise RuntimeError(f"{case.get('case')} cleanup receipt is missing")
         if not case.get("positive_control") or not case.get("negative_control"):
             raise RuntimeError(f"{case.get('case')} control receipt is missing")
-        if not isinstance(case.get("deadline_seconds"), int) or not (
+        if type(case.get("deadline_seconds")) is not int or not (
             1 <= case["deadline_seconds"] <= 60
         ):
             raise RuntimeError(
                 f"{case.get('case')} deadline receipt is missing or too large"
             )
     retry = next(c for c in cases if c["case"] == "retry")
-    if (
-        retry.get("launch_count_before_and_after_recovery") != 1
-        or retry.get("launch_count_after_duplicate_retry") != 1
-    ):
-        raise RuntimeError("retry no-duplicate-effect readback failed")
     cancellation = next(c for c in cases if c["case"] == "cancellation")
-    if cancellation.get("pre_dispatch_orphan_launches") != 0:
-        raise RuntimeError("cancellation orphan-work readback failed")
-    if cancellation.get("accepted_cancel_effect_count") != 1:
-        raise RuntimeError("cancellation effect readback failed")
+    for receipt, field, expected_count in (
+        (report, "launch_count", 2),
+        (report, "cancel_count", 1),
+        (retry, "launch_count_before_and_after_recovery", 1),
+        (retry, "launch_count_after_duplicate_retry", 1),
+        (cancellation, "pre_dispatch_orphan_launches", 0),
+        (cancellation, "accepted_cancel_effect_count", 1),
+    ):
+        count = receipt.get(field)
+        if type(count) is not int or count != expected_count:
+            raise RuntimeError(f"incorrect effect count: {field}")
     replay = next(c for c in cases if c["case"] == "replay")
     count_before = replay.get("peer_event_count_before_replay")
     count_after = replay.get("peer_event_count_after_replay")
     if (
         type(count_before) is not int
         or type(count_after) is not int
-        or count_before < 0
-        or count_after < 0
+        or count_before < report["launch_count"] + report["cancel_count"]
         or count_before != count_after
     ):
         raise RuntimeError("replay repeated peer effects")
     outcomes = replay.get("expected_and_observed_outcomes", {})
-    if (
-        not isinstance(outcomes, dict)
-        or len(outcomes) != 3
-        or Counter(outcomes.values())
-        != Counter(["observed_completed", "observed_completed", "observed_cancelled"])
-    ):
-        raise RuntimeError("replay terminal outcome readback differs from expectation")
     identity = next(c for c in cases if c["case"] == "identity")
     histories = identity.get("history_bindings")
-    expected_workflow_ids = {
-        retry.get("retry_job_id"),
-        "job-" + hashlib.sha256(b"task-1\n2").hexdigest(),
-        "job-" + hashlib.sha256(b"task-race\n1").hexdigest(),
+
+    # Mirror runtime::child_id independently of IDs supplied by the receipt.
+    def job_id(task: str, revision: int) -> str:
+        return "job-" + hashlib.sha256(f"{task}\n{revision}".encode()).hexdigest()
+
+    retry_id = job_id("task-1", 1)
+    race_id = job_id("task-race", 1)
+    expected_history = {
+        ("task-1", 1, "operation-1"): "observed_completed",
+        ("task-1", 2, "operation-2"): "observed_completed",
+        ("task-race", 1, "race-operation"): "observed_cancelled",
+    }
+    expected_outcomes = {
+        job_id(task, revision): state
+        for (task, revision, _), state in expected_history.items()
     }
     if (
-        not isinstance(histories, dict)
-        or len(histories) != 3
-        or None in expected_workflow_ids
-        or set(outcomes) != expected_workflow_ids
-        or set(histories) != set(outcomes)
+        retry.get("retry_status") != "duplicate_delivery"
+        or retry.get("retry_job_id") != retry_id
+        or not isinstance(histories, dict)
+        or outcomes != expected_outcomes
+        or set(histories) != set(expected_outcomes)
         or identity.get("post_replay_snapshots_equal") is not True
     ):
         raise RuntimeError("execution identity/replay readback is missing")
@@ -349,38 +367,57 @@ def verify_harness(
         equal_complete_bindings,
     )
 
-    for binding in histories.values():
+    for task, revision, operation in expected_history:
+        binding = histories[job_id(task, revision)]
         if not complete_binding(binding):
             raise RuntimeError("history execution identity binding is incomplete")
         if (
-            binding["policy_revision"] != "policy-1"
+            binding["task_id"] != task
+            or binding["revision"] != revision
+            or binding["operation_id"] != operation
+            or binding["policy_revision"] != "policy-1"
             or binding["host_id"] != "offline-selected-host"
             or binding["workspace_id"] != "selected-workspace"
             or binding["lease_epoch"] != 1
         ):
             raise RuntimeError("history execution identity binding changed")
-    expected_history = {
-        ("task-1", 1, "operation-1"): "observed_completed",
-        ("task-1", 2, "operation-2"): "observed_completed",
-        ("task-race", 1, "race-operation"): "observed_cancelled",
-    }
-    observed_history: Counter[tuple[str, int, str]] = Counter()
-    for workflow_id, binding in histories.items():
-        identity_key = (
-            binding["task_id"],
-            binding["revision"],
-            binding["operation_id"],
-        )
-        expected = expected_history.get(identity_key)
-        if expected is None or outcomes.get(workflow_id) != expected:
-            raise RuntimeError("replay outcome is not bound to its execution identity")
-        observed_history[identity_key] += 1
-    if observed_history != Counter(expected_history.keys()):
-        raise RuntimeError(
-            "history bindings do not cover each expected workflow revision"
-        )
+
+    race = report.get("race_observations")
+    if not isinstance(race, dict):
+        raise RuntimeError("missing cancellation observations")
+    held = race.get("before_release")
+    reply = race.get("online_reply_after_release")
+    order = race.get("temporal_history_order")
+    if (
+        not isinstance(held, dict)
+        or not isinstance(reply, dict)
+        or not isinstance(order, dict)
+    ):
+        raise RuntimeError("incomplete cancellation observations")
+    accepted = order.get("cancel_update_accepted_event")
+    completed = order.get("online_activity_completed_event")
+    if (
+        held.get("cancellation") != "requested"
+        or held.get("state") != "scheduled"
+        or reply.get("status") != "online"
+        or type(accepted) is not int
+        or type(completed) is not int
+        or not 0 < accepted < completed
+    ):
+        raise RuntimeError("cancellation history order or held observation is invalid")
+    for observation in (held, reply):
+        if (
+            observation.get("native_session_id", "") is not None
+            or not complete_binding(observation.get("binding"))
+            or observation["binding"] != histories[race_id]
+        ):
+            raise RuntimeError("pre-dispatch cancellation changed execution identity")
     try:
-        equal_complete_bindings(retry.get("binding"), identity.get("binding"))
+        observed = equal_complete_bindings(
+            retry.get("binding"), identity.get("binding")
+        )
+        if observed != histories[retry_id]:
+            raise RuntimeError("retry binding differs from the original history")
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
     return cases

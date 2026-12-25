@@ -28,6 +28,7 @@ if TYPE_CHECKING or __package__:
         PLATFORM_IMAGE_ID,
         LocalDockerObserver,
         LocalNoRebuildError,
+        confirmed_absent,
         validate_no_rebuild_events,
         verify_core_candidate_parent,
         verify_temporal_inputs,
@@ -42,6 +43,7 @@ else:
         PLATFORM_IMAGE_ID,
         LocalDockerObserver,
         LocalNoRebuildError,
+        confirmed_absent,
         validate_no_rebuild_events,
         verify_core_candidate_parent,
         verify_temporal_inputs,
@@ -752,11 +754,7 @@ def test(
                         payload = attrs["ActivityTaskScheduledEventAttributes"][
                             "input"
                         ]["payloads"][0]["data"]
-                        call = json.loads(base64.b64decode(payload))
-                        if isinstance(call.get("admission"), dict) and call.get(
-                            "action"
-                        ):
-                            scheduled_calls.append(call)
+                        scheduled_calls.append(json.loads(base64.b64decode(payload)))
                     check(
                         scheduled_calls,
                         f"history has no effect-port calls for {workflow_id}",
@@ -890,13 +888,21 @@ def test(
             )
         # Lane cleanup is checked after worker failure and successful replay alike.
         if local_observer is None:
-            for name in [lane.name, worker, worker2]:
+            for kind, name in (
+                ("container", lane.server),
+                ("container", worker),
+                ("container", worker2),
+                ("network", lane.network),
+                ("volume", lane.volume),
+            ):
+                result = subprocess.run(
+                    ["docker", kind, "inspect", name],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
                 check(
-                    subprocess.run(
-                        ["docker", "inspect", name], capture_output=True, timeout=30
-                    ).returncode
-                    != 0,
-                    "container leaked",
+                    confirmed_absent(kind, name, result), f"unverified {kind} cleanup"
                 )
         report: dict[str, Any] = {
             "status": "passed",

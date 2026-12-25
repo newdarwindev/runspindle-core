@@ -40,6 +40,53 @@ class TemporalReceiptValidationTests(unittest.TestCase):
     def test_original_offline_four_case_receipt_passes(self) -> None:
         self.verify()
 
+    def test_each_recorded_readback_is_required(self) -> None:
+        for check in self.original["checks"]:
+            with self.subTest(check=check):
+                report = copy.deepcopy(self.original)
+                report["checks"].remove(check)
+                self.rejects(report)
+
+    def test_effect_counts_and_deadlines_require_integers(self) -> None:
+        for name, field, value in (
+            ("retry", "launch_count_before_and_after_recovery", True),
+            ("retry", "launch_count_after_duplicate_retry", 1.0),
+            ("cancellation", "accepted_cancel_effect_count", True),
+            ("cancellation", "pre_dispatch_orphan_launches", False),
+            ("identity", "deadline_seconds", True),
+        ):
+            with self.subTest(field=field):
+                report = copy.deepcopy(self.original)
+                cases = report["core_temporal_contracts"]["cases"]
+                next(c for c in cases if c["case"] == name)[field] = value
+                self.rejects(report)
+
+    def test_matching_receipts_cannot_substitute_another_execution(self) -> None:
+        for change in ("swap", "rename", "rebind", "fresh_admission"):
+            with self.subTest(change=change):
+                report = copy.deepcopy(self.original)
+                receipts = report["core_temporal_contracts"]["cases"]
+                cases = {c["case"]: c for c in receipts}
+                retry = cases["retry"]
+                first = retry["retry_job_id"]
+                histories = cases["identity"]["history_bindings"]
+                outcomes = cases["replay"]["expected_and_observed_outcomes"]
+                second = next(k for k, v in histories.items() if v["revision"] == 2)
+                if change == "swap":
+                    histories[first], histories[second] = (
+                        histories[second],
+                        histories[first],
+                    )
+                elif change == "rename":
+                    retry["retry_job_id"] = "job-unrelated"
+                    histories["job-unrelated"] = histories.pop(first)
+                    outcomes["job-unrelated"] = outcomes.pop(first)
+                elif change == "rebind":
+                    retry["binding"] = cases["identity"]["binding"] = histories[second]
+                else:
+                    retry["retry_status"] = "admitted"
+                self.rejects(report)
+
     def test_duplicate_case_is_rejected(self) -> None:
         report = copy.deepcopy(self.original)
         cases = report["core_temporal_contracts"]["cases"]
@@ -48,6 +95,32 @@ class TemporalReceiptValidationTests(unittest.TestCase):
 
         report = copy.deepcopy(self.original)
         report["core_temporal_contracts"]["cases"].pop()
+        self.rejects(report)
+
+    def test_cancellation_requires_ordered_readback_without_a_session(self) -> None:
+        for section, field, value in (
+            ("before_release", "state", "observed_cancelled"),
+            ("before_release", "native_session_id", "invented-session"),
+            ("online_reply_after_release", "status", "offline"),
+            ("online_reply_after_release", "binding", None),
+            ("temporal_history_order", "online_activity_completed_event", 1),
+            ("temporal_history_order", "cancel_update_accepted_event", True),
+        ):
+            with self.subTest(section=section, field=field):
+                report = copy.deepcopy(self.original)
+                report["race_observations"][section][field] = value
+                self.rejects(report)
+
+    def test_replay_ledger_must_account_for_observed_effects(self) -> None:
+        for field in ("launch_count", "cancel_count"):
+            report = copy.deepcopy(self.original)
+            report[field] += 1
+            self.rejects(report)
+        report = copy.deepcopy(self.original)
+        cases = report["core_temporal_contracts"]["cases"]
+        replay = next(c for c in cases if c["case"] == "replay")
+        replay["peer_event_count_before_replay"] = 0
+        replay["peer_event_count_after_replay"] = 0
         self.rejects(report)
 
     def test_extra_retry_effect_and_failed_teardown_remain_rejected(self) -> None:
@@ -189,6 +262,27 @@ class TemporalReceiptValidationTests(unittest.TestCase):
                 )
                 identity["binding"][field] = value
                 self.rejects(report)
+
+    def test_full_admission_projects_only_identity_and_checks_every_call(self) -> None:
+        binding = self.original["core_temporal_contracts"]["cases"][-1]["binding"]
+        admission = {
+            **binding,
+            "version": "runspindle.runtime.v1",
+            "delivery_namespace": "synthetic",
+            "delivery_id": "delivery-1",
+            "predecessor_revision": None,
+            "normalized_digest": "a" * 64,
+            "grant_ref": "grant-1",
+        }
+        call = {"action": "observe_host", "admission": admission}
+        self.assertEqual(observed_history_binding(admission, [call]), binding)
+        for invalid in (
+            {"action": "launch"},
+            {"admission": admission},
+            {"action": "launch", "admission": dict(admission, lease_epoch=2)},
+        ):
+            with self.assertRaises(ValueError):
+                observed_history_binding(admission, [call, invalid])
 
     def test_observed_history_binding_requires_and_records_all_seven_fields(
         self,

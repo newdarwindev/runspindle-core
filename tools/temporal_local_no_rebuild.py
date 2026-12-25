@@ -94,6 +94,25 @@ class LocalNoRebuildError(RuntimeError):
     """A local no-rebuild prerequisite or readback failed closed."""
 
 
+def confirmed_absent(
+    kind: str, name: str, result: subprocess.CompletedProcess[str]
+) -> bool:
+    """Only an exact missing-resource response proves absence, even during cleanup."""
+    if result.returncode != 1 or result.stdout.strip() not in ("", "[]"):
+        return False
+    messages = {
+        f"Error: No such {kind}: {name}",
+        f"Error response from daemon: No such {kind}: {name}",
+    }
+    if kind == "container":
+        messages.add(f"Error: No such object: {name}")
+    elif kind == "network":
+        messages.add(f"Error response from daemon: network {name} not found")
+    elif kind == "volume":
+        messages.add(f"Error response from daemon: get {name}: no such volume")
+    return result.stderr.strip() in messages
+
+
 def remaining_seconds(deadline: float, *, cleanup: bool = False) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0 and not cleanup:
@@ -1130,10 +1149,7 @@ class LocalDockerObserver:
             args, capture_output=True, text=True, timeout=30, check=False
         )
         if result.returncode:
-            lower = (result.stderr or "").lower()
-            if not any(
-                token in lower for token in ("no such", "not found", "does not exist")
-            ):
+            if not confirmed_absent(kind, name, result):
                 raise LocalNoRebuildError("resource inspection was denied or ambiguous")
             return result.returncode, None
         try:
